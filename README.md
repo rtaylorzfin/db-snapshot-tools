@@ -203,6 +203,11 @@ explain, because the hash depends on another table. A design is in
 [docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md); the code has one seam for
 it (`ColumnSql`).
 
+**Rules derived from the catalog.** Read identity / `nextval` columns and foreign keys from the PostgreSQL
+catalog at each snapshot instead of guessing from names, keep the registry for what cannot be derived,
+add a `rules` command that shows where each rule came from, and compare table by table when the rules
+differ. See [docs/design-catalog-rules.md](docs/design-catalog-rules.md).
+
 **Run from the dev-stacks orchestrator.** The jar could be the first "z extension", installed and run
 as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names and output directories.
 

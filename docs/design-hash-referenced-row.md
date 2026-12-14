@@ -1,6 +1,7 @@
 # Design: hash the referenced row instead of the id
 
 Status: proposal, not built. Facts below are from ZFIN's database on a dev stack.
+Companion: [design-catalog-rules.md](design-catalog-rules.md) (catalog-derived rules, per-table comparison).
 
 ## Problem
 
