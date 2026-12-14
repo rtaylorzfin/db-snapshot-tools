@@ -124,4 +124,50 @@ public class ChurnRulesTest {
         assertFalse("the other registry includes are unaffected",
                 across.isChurn("public.expression_term_fast_search", "etfs_xpatres_pk_id", "integer", false));
     }
+
+    @Test
+    public void noRegistryMeansTheAutomaticRulesOnly() throws Exception {
+        ChurnRules r = ChurnColumns.loadRegistry(null);
+        assertEquals("none", r.registryName());
+        assertEquals(ChurnColumns.sha256(new byte[0]), r.registrySha256());
+        assertNull(r.directive("public.entrez_gene", "eg_acc_num"));
+        assertTrue("auto rules still apply", r.isChurn("public.entrez_gene", "eg_acc_num", "integer", true));
+        assertEquals("none", ChurnColumns.loadRegistry("").registryName());
+    }
+
+    @Test
+    public void aRegistryRecordsItsNameAndTheHashOfItsContents() throws Exception {
+        ChurnRules zfin = ChurnColumns.loadRegistry("zfin");
+        assertEquals("zfin", zfin.registryName());
+        assertTrue(zfin.registrySha256().matches("[0-9a-f]{64}"));
+        java.nio.file.Path f = java.nio.file.Files.createTempFile("registry", ".tsv");
+        try {
+            byte[] bytes = "public.t exclude load_name\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.file.Files.write(f, bytes);
+            ChurnRules r = ChurnColumns.loadRegistry(f.toString());
+            assertEquals(f.toString(), r.registryName());
+            assertEquals(ChurnColumns.sha256(bytes), r.registrySha256());
+            assertNotEquals(zfin.registrySha256(), r.registrySha256());
+            assertTrue(r.isChurn("public.t", "load_name", "text", false));
+        } finally {
+            java.nio.file.Files.delete(f);
+        }
+    }
+
+    @Test
+    public void aMissingRegistryFileIsAUsageError() throws Exception {
+        try {
+            ChurnColumns.loadRegistry("/no/such/registry.tsv");
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("registry not found"));
+        }
+    }
+
+    @Test
+    public void theBundledZfinRegistryIsTheOneShippedWithTheOriginalTools() throws Exception {
+        // pinned: changing ZFIN's rules is a new release, and this reminds whoever does it
+        assertEquals("include", ChurnColumns.loadRegistry("zfin").directive("public.sequence_feature_chromosome_location_generated", "sfclg_fdb_db_id"));
+        assertEquals("same-db", ChurnColumns.loadRegistry("zfin").directive("public.pheno_term_fast_search", "ptfs_psg_id"));
+    }
 }

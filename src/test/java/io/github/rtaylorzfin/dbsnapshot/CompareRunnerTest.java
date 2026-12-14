@@ -201,6 +201,47 @@ public class CompareRunnerTest {
     }
 
     @Test
+    public void snapshotsTakenWithDifferentRegistriesAreRefused() throws IOException {
+        Path b = snapshot("b", "public,t,1,x,,x\n");
+        Path a = snapshot("a", "public,t,1,x,,x\n");
+        write(b.resolve("registry.txt"), "name=zfin\nsha256=aaaaaaaaaaaaaaaaaaaaaaaa\n");
+        write(a.resolve("registry.txt"), "name=my.tsv\nsha256=bbbbbbbbbbbbbbbbbbbbbbbb\n");
+        Path out = tmp.getRoot().toPath().resolve("out");
+        try {
+            compare(b, a, out, true);
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("different registries"));
+            assertTrue(e.getMessage().contains("zfin sha256 aaaaaaaaaaaa"));
+            assertTrue(e.getMessage().contains("my.tsv sha256 bbbbbbbbbbbb"));
+        }
+        assertFalse(Files.exists(out.resolve("comparison.csv")));
+    }
+
+    @Test
+    public void oneSnapshotWithoutARecordedRegistryIsRefusedButTwoWithoutAreCompared() throws IOException {
+        Path b = snapshot("b", "public,t,1,x,,x\n");
+        Path a = snapshot("a", "public,t,1,x,,x\n");
+        assertEquals(2, compare(b, a, tmp.getRoot().toPath().resolve("out"), true).size());
+        write(a.resolve("registry.txt"), "name=none\nsha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n");
+        try {
+            compare(b, a, tmp.getRoot().toPath().resolve("out2"), true);
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("before: not recorded"));
+        }
+    }
+
+    @Test
+    public void theSameRegistryContentsUnderDifferentNamesCompare() throws IOException {
+        Path b = snapshot("b", "public,t,1,x,,x\n");
+        Path a = snapshot("a", "public,t,1,x,,x\n");
+        write(b.resolve("registry.txt"), "name=zfin\nsha256=abc123\n");
+        write(a.resolve("registry.txt"), "name=/tmp/copy.tsv\nsha256=abc123\n");
+        assertEquals(2, compare(b, a, tmp.getRoot().toPath().resolve("out"), true).size());
+    }
+
+    @Test
     public void aDirectoryWithoutASummaryIsRefused() throws IOException {
         Path empty = tmp.newFolder("empty").toPath();
         Path ok = snapshot("ok", "");
