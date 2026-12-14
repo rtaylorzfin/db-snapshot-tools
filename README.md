@@ -1,0 +1,211 @@
+# db-snapshot-tools
+
+Compare two PostgreSQL databases (or one database before and after a change) table by table.
+Take a snapshot of each, then compare the snapshots. The report says, per table, how many rows
+were added and removed, and ends with a one-line verdict: was any content added or lost, or only
+duplicate copies of rows that were already there?
+
+It was written for [ZFIN](https://zfin.org), to check what a data-load change did to the database,
+and works on any PostgreSQL database. One self-contained jar, Java 21 or later, no installation.
+
+- A snapshot is a directory of plain files: a per-table summary (row count, content hash) and,
+  if you ask, every row's hash and the rows themselves.
+- Hashing and sorting happen inside PostgreSQL; the results stream to disk, so memory use does not
+  grow with table size (about 0.5 GB of JVM for ZFIN's 566 tables).
+- Comparing needs no database: it reads the two directories.
+- Columns that churn without meaning anything (timestamps, regenerated surrogate ids) can be left
+  out of a second, "real" hash, so a rebuilt table with new ids does not look like a rewrite.
+
+## Quick start
+
+Download `db-snapshot-tools.jar` from the
+[latest release](https://github.com/rtaylorZFIN/db-snapshot-tools/releases/latest), then:
+
+```bash
+# any database
+java -jar db-snapshot-tools.jar snapshot --db mydb --host localhost --user me --with-hashes --outdir before
+# ... run the load, or the other database ...
+java -jar db-snapshot-tools.jar snapshot --db mydb --host localhost --user me --with-hashes --outdir after
+java -jar db-snapshot-tools.jar compare --before before --after after --out diff
+```
+
+The last lines of the output look like
+
+```
+VERDICT: no content added or lost; 199,005 duplicate copies removed (public.pheno_term_fast_search)
+```
+
+or `VERDICT: content changed in 2 tables: public.a (+1 added, -1 lost), public.b (-1 lost)`.
+
+### In a ZFIN stack
+
+A ZFIN stack sets `ZFIN_PROPERTIES_PATH`, so no connection flags are needed. Use ZFIN's rules
+(`--registry zfin`, below) and a path inside the worktree, because `z run` starts a fresh container
+and anything under `/tmp` is gone when it exits:
+
+```bash
+z run -- java -jar db-snapshot-tools.jar snapshot --registry zfin --with-rows --outdir cmp-out/before
+```
+
+### How to connect
+
+In order: `--jdbc-url URL`; else the `JDBC_URL` line of the Java properties file named by the
+environment variable `ZFIN_PROPERTIES_PATH` (what ZFIN's stacks set); else `--db NAME` on
+`localhost`. `--host` and `--db` replace the host and database of whichever URL was found.
+`--user` (or `PGUSER`) and `PGPASSWORD` supply credentials; otherwise the PostgreSQL driver's
+defaults apply, including `~/.pgpass`.
+
+## Commands
+
+Run any command with `--help`. A flag wins over its environment variable (shown in brackets).
+
+### `snapshot`
+
+Writes under `--outdir` (created with parents; there is no default location):
+
+```
+summary.csv                       one row per table: row count, content hash, excluded columns, real hash
+mode.txt                          same-db or across-databases (see below)
+registry.txt                      the rules used: name, SHA-256 of the rules, same-db columns left out
+hashes/<schema>.<table>.md5       sorted per-row hashes                      (--with-hashes)
+hashes/<schema>.<table>.real.md5  same, over the meaningful columns          (tables with churn columns)
+rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--with-rows)
+```
+
+| Flag | |
+|---|---|
+| `--outdir DIR` | where to write (required) `[OUTDIR]` |
+| `--tables a.b,c.d` | only these `schema.table` names; a name that matches no table is an error `[TABLES]` |
+| `--schemas s1,s2` | only these schemas (default: all user schemas) `[SCHEMAS]` |
+| `--exclude REGEX` | skip tables whose `schema.table` matches (Java regex) `[EXCLUDE]` |
+| `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
+| `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
+| `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
+| `--registry SPEC` | churn column rules: a file, or the bundled name `zfin` (default: none) `[REGISTRY]` |
+| `--across-databases` | see "Comparing two different databases" |
+| `--db`, `--host`, `--user`, `--jdbc-url` | the connection `[DBNAME, PGHOST, PGUSER]` |
+
+Without `--with-hashes` a snapshot is quick and writes only `summary.csv`; the comparison then has
+counts and a changed / unchanged flag per table, and the verdict says it cannot tell content from
+duplicates. On a full ZFIN database, `--with-hashes` takes about 15 minutes and 4-5 GB.
+
+### `compare`
+
+`compare --before DIR --after DIR --out DIR [--no-rows] [--expect-no-content-change]`
+
+Writes `comparison.csv` and, when both snapshots have `rows/`, the rows behind each real change to
+`rows/<schema>.<table>.added.tsv` (only in after) and `.removed.tsv` (only in before). It prints a
+summary table and a final `VERDICT:` line. It refuses two snapshots taken in different modes or with
+different registries (exit status 2, nothing written), because their real hashes leave out different
+columns.
+
+`comparison.csv` columns: `before_count, after_count, delta`; `rows_added, rows_removed` (full rows
+on one side only); `real_rows_added, real_rows_removed` (the same, leaving out `excluded_cols`);
+`status` (added, removed, changed, unchanged); and the split of the real churn:
+
+- `dup_copies_removed` / `dup_copies_added`: extra copies of a row that exists on both sides. Losing
+  one of two identical rows is one duplicate copy removed.
+- `content_lost` / `content_added`: rows whose content is only in before / only in after. A whole
+  table added or removed counts here.
+- `judged_without`: columns left out only because of `--across-databases`.
+
+The verdict is information, not a test: the exit status is 0 whatever it finds. With
+`--expect-no-content-change` the exit status is 1 when content was added or lost, or could not be
+determined (for example, snapshots without hashes). Duplicate copies alone do not count.
+
+### `churn-columns`
+
+`churn-columns [--registry SPEC] [--across-databases] [--schemas ...] [schema.table ...]` prints
+`schema|table|excluded_cols|meaningful_cols` per table: what the real hash leaves out. Use it to
+check the rules before a long snapshot.
+
+### Exit status and output permissions
+
+0 ok, 1 failure (or `--expect-no-content-change` violated), 2 usage error. Every directory and file
+the tools create is made group-writable (directories `2775`, files `664`, by an explicit chmod, so
+a umask does not matter). In a container that runs as another user than you, you can then still
+copy into, delete or overwrite the output from the host, provided you share the group.
+
+## The rules: which columns are churn
+
+The real hash leaves out columns that change on every load without meaning anything:
+
+- date, time and timestamp columns;
+- integer, bigint and smallint columns named `id` or `*_id`;
+- a single-column integer primary key, whatever its name.
+
+With no `--registry` only these automatic rules apply, which keeps the tool generic. A rules file
+adds table-specific lines (whitespace-separated, `#` comments):
+
+```
+public.t  exclude  load_name,batch   # churn the automatic rules miss
+public.t  include  other_id          # a meaningful integer *_id the rules would drop
+public.t  same-db  ptfs_psg_id       # include, but exclude with --across-databases
+```
+
+`--registry FILE` reads a file; `--registry zfin` is ZFIN's own rules, bundled in the jar for
+convenience (`src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.tsv`). Changing
+the bundled rules means a new release of this tool; to use different rules, pass a file. Each
+snapshot records which rules it used (name and SHA-256 of their contents) in `registry.txt`, and
+`compare` refuses a mismatch.
+
+## Comparing two different databases (`--across-databases`)
+
+Some ids are stable across reruns of one database but are assigned afresh by each independent load.
+ZFIN's `ptfs_psg_id` (in `pheno_term_fast_search`) is one. Compared across two databases, such a
+column shows rows that differ with no real change. When the two snapshots come from different
+databases, take **both** with `--across-databases`: the rules file's `same-db` columns are then left
+out of the real hash (without the flag they count, as `include`). The mode is recorded in `mode.txt`.
+
+**The trade-off.** Without `ptfs_psg_id` a `pheno_term_fast_search` row is only (term, tag,
+is_direct), so unrelated rows look identical. A row re-pointed to a different phenotype statement is
+not noticed, and a row lost from statement A counts as a "duplicate copy removed" whenever statement B
+has the same term. The tool says so: for every table that had columns left out this way, `comparison.csv`
+has them in `judged_without`, the console marks the table `(judged without ...)`, and the verdict
+reads "no content added or lost **at the level compared**" with the table annotated, for example
+
+```
+VERDICT: no content added or lost at the level compared; 199,005 duplicate copies removed (public.pheno_term_fast_search [judged without ptfs_psg_id])
+```
+
+At ZFIN the backstop is matching the content of `phenotype_observation_generated` between the two
+databases, which is where the statements themselves live. Use `--across-databases` for comparisons
+between databases only, not for before / after on one database.
+
+## Build and test
+
+```
+./gradlew build          # tests, and build/libs/db-snapshot-tools.jar
+./gradlew test
+```
+
+The unit tests need nothing. The database tests create and drop a scratch schema in a PostgreSQL
+that may be written to, named by the environment variable `SNAPSHOT_TEST_JDBC_URL` (for example
+`jdbc:postgresql://localhost:5432/postgres?user=postgres&password=postgres`); without it they are
+skipped. CI runs them against a PostgreSQL service container (rather than Testcontainers: no Docker
+inside the build, and the same setup works anywhere) and sets `SNAPSHOT_TEST_REQUIRED`, so a missing
+database fails the build instead of skipping the tests.
+
+Pushing a tag `vX.Y.Z` builds the jar with that version and attaches it to a GitHub release
+(`.github/workflows/ci.yml`). `java -jar db-snapshot-tools.jar --version` prints it.
+
+## Possible future work
+
+**Hash the referenced row's content instead of the id.** For an integer id that points into another
+regenerated table (today `ptfs_psg_id`), join to the parent row and hash its meaningful content (or
+the parent's real hash) in place of the id: "psg_id 764154069" becomes "the phenotype statement with
+this content". One mode would then be right both within a database and across databases, would catch
+a row re-pointed to a different statement even across stacks, and would make `same-db` and
+`--across-databases` unnecessary. Cost: a lookup per referencing column, the parent's own rules, and
+a decision for ids that point at nothing. Open question: the tool should stay easy to run and
+understand; hashing by reference removes a flag but makes "why does this row differ?" harder to
+explain, because the hash depends on another table. A design is in
+[docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md); the code has one seam for
+it (`ColumnSql`).
+
+**Run from the dev-stacks orchestrator.** The jar could be the first "z extension", installed and run
+as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names and output directories.
+
+## License
+
+Not chosen yet.
