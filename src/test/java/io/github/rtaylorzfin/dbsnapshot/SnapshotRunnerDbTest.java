@@ -100,6 +100,8 @@ public class SnapshotRunnerDbTest {
         assertTrue(w, w.startsWith(SCHEMA + ",g,2,"));
         assertEquals("nothing excluded within one database", "", w.split(",", -1)[4]);
         assertEquals("grp", a.split(",", -1)[4]);
+        assertTrue(read(across.resolve("registry.txt")).contains("same_db_left_out=" + SCHEMA + ".g:grp\n"));
+        assertTrue("nothing recorded within one database", read(within.resolve("registry.txt")).contains("same_db_left_out=\n"));
         assertEquals("the raw content hash is the same in both modes",
                 w.split(",")[3], a.split(",")[3]);
         assertNotEquals("the real hash differs: it was computed over different columns", w.split(",")[5], a.split(",")[5]);
@@ -113,6 +115,24 @@ public class SnapshotRunnerDbTest {
             fail();
         } catch (UsageException e) {
             assertTrue(e.getMessage().contains("different modes"));
+        }
+    }
+
+    @Test
+    public void snapshotOutputIsGroupWritableIncludingNewParents() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".p (v text)", "INSERT INTO " + SCHEMA + ".p VALUES ('a')");
+        Path dir = tmp.getRoot().toPath().resolve("deep/er/snap");
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.rows = true;
+        o.hashes = true;
+        new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
+        for (Path p : new Path[]{tmp.getRoot().toPath().resolve("deep"), tmp.getRoot().toPath().resolve("deep/er"), dir,
+                dir.resolve("hashes"), dir.resolve("rows"), dir.resolve("summary.csv"), dir.resolve("mode.txt"),
+                dir.resolve("hashes/" + SCHEMA + ".p.md5"), dir.resolve("rows/" + SCHEMA + ".p.rows.tsv")}) {
+            assertTrue(p + " should be group writable",
+                    Files.getPosixFilePermissions(p).contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE));
         }
     }
 
@@ -161,11 +181,11 @@ public class SnapshotRunnerDbTest {
         List<String> csv = Files.readAllLines(out.resolve("comparison.csv"));
         String t = csv.stream().filter(l -> l.startsWith(SCHEMA + ",t,")).findFirst().get();
         // 4 rows -> 3; every raw hash changed (new ids), but only 2 real changes: the edit (1 added, 1 removed)
-        // and the lost duplicate (1 removed)
-        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed", t);
-        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed"));
-        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added"));
-        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged"));
+        // and the lost duplicate (1 removed, a duplicate copy)
+        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,", t);
+        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,"));
+        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,"));
+        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,"));
 
         List<String> added = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".t.added.tsv"));
         assertEquals(2, added.size());   // header + the edited row

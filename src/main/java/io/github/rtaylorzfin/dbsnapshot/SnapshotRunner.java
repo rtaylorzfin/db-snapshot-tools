@@ -145,21 +145,47 @@ public class SnapshotRunner {
         return new String[]{name, sha};
     }
 
+    /** table -> same-db columns that a snapshot (taken with --across-databases) left out of its real hash. */
+    static java.util.Map<String, String> readSameDbLeftOut(Path dir) throws IOException {
+        java.util.Map<String, String> m = new java.util.HashMap<>();
+        Path f = dir.resolve(REGISTRY_FILE);
+        if (Files.isRegularFile(f)) {
+            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+                if (line.startsWith("same_db_left_out=")) {
+                    for (String e : line.substring("same_db_left_out=".length()).split(";")) {
+                        int colon = e.indexOf(':');
+                        if (colon > 0) {
+                            m.put(e.substring(0, colon), e.substring(colon + 1));
+                        }
+                    }
+                }
+            }
+        }
+        return m;
+    }
+
     static String ident(String s) {
         return '"' + s.replace("\"", "\"\"") + '"';
     }
 
     /** ';'-separated column names -> a quoted ROW(...) expression. */
     static String rowExpr(List<String> cols) {
+        return rowExpr(null, cols, ColumnSql.PLAIN);
+    }
+
+    static String rowExpr(String schemaTable, List<String> cols, ColumnSql columnSql) {
         StringBuilder sb = new StringBuilder("ROW(");
         for (int i = 0; i < cols.size(); i++) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(ident(cols.get(i)));
+            sb.append(columnSql.of(schemaTable, cols.get(i)));
         }
         return sb.append(')').toString();
     }
+
+    /** How meaningful columns enter the real hash; see {@link ColumnSql}. */
+    ColumnSql columnSql = ColumnSql.PLAIN;
 
     private final Connection conn;
     private final Options opt;
@@ -172,6 +198,14 @@ public class SnapshotRunner {
     }
 
     public void run() throws IOException, SQLException {
+        try {
+            runSnapshot();
+        } finally {
+            Perms.openUp(opt.outdir);   // also after a failure: a half-made snapshot should still be removable by the host user
+        }
+    }
+
+    private void runSnapshot() throws IOException, SQLException {
         Path summary = opt.outdir.resolve(SUMMARY);
         if (Files.exists(summary)) {
             if (!opt.force) {
@@ -179,12 +213,12 @@ public class SnapshotRunner {
             }
             clearOldFiles();
         }
-        Files.createDirectories(opt.outdir);
+        Perms.createDirectories(opt.outdir);
         if (opt.hashes) {
-            Files.createDirectories(opt.outdir.resolve(HASHES));
+            Perms.createDirectories(opt.outdir.resolve(HASHES));
         }
         if (opt.rows) {
-            Files.createDirectories(opt.outdir.resolve(ROWS));
+            Perms.createDirectories(opt.outdir.resolve(ROWS));
         }
 
         List<TableRef> tables = listTables();
@@ -199,8 +233,16 @@ public class SnapshotRunner {
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
+        StringBuilder leftOut = new StringBuilder();
+        for (ChurnRules.TableColumns tc : cols.values()) {
+            List<String> l = rules.sameDbLeftOut(tc.fqn(), tc.excluded);
+            if (!l.isEmpty()) {
+                leftOut.append(leftOut.length() > 0 ? ";" : "").append(tc.fqn()).append(':').append(String.join(",", l));
+            }
+        }
         Files.write(opt.outdir.resolve(REGISTRY_FILE),
-                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\n").getBytes(StandardCharsets.UTF_8));
+                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256()
+                        + "\nsame_db_left_out=" + leftOut + "\n").getBytes(StandardCharsets.UTF_8));
         Path tmp = opt.outdir.resolve(SUMMARY + ".tmp");
         try (CSVPrinter printer = new CSVPrinter(Files.newBufferedWriter(tmp, StandardCharsets.UTF_8), CSV_FORMAT)) {
             printer.printRecord((Object[]) SUMMARY_HEADER.split(","));
@@ -265,7 +307,7 @@ public class SnapshotRunner {
 
     /** @return {row_count, content_hash, real_hash} */
     private String[] snapshot(TableRef t, List<String> excluded, List<String> meaningful) throws IOException, SQLException {
-        String realExpr = excluded.isEmpty() ? null : "md5(" + rowExpr(meaningful) + "::text)";
+        String realExpr = excluded.isEmpty() ? null : "md5(" + rowExpr(t.fqn(), meaningful, columnSql) + "::text)";
         String q = t.quoted();
         if (!opt.hashes) {
             // count + content hash in one pass, hashing and ordering inside Postgres.

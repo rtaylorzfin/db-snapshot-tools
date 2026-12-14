@@ -20,6 +20,45 @@ public final class SortedMerge {
     private SortedMerge() {
     }
 
+    /**
+     * Splits the difference between two sorted hash files into duplicate copies and real content.
+     * A key that is on both sides, just a different number of times, is a duplicate copy added or
+     * removed; a key on one side only is content added or lost (all its copies).
+     *
+     * @return {duplicate copies removed, rows of content lost, duplicate copies added, rows of content added}
+     */
+    public static long[] classify(Reader before, Reader after) throws IOException {
+        try (BufferedReader a = new BufferedReader(before); BufferedReader b = new BufferedReader(after)) {
+            long[] r = new long[4];
+            String la = a.readLine();
+            String lb = b.readLine();
+            while (la != null || lb != null) {
+                int c = la == null ? 1 : lb == null ? -1 : la.compareTo(lb);
+                String key = c <= 0 ? la : lb;
+                long ca = 0;
+                long cb = 0;
+                if (c <= 0) {
+                    while (la != null && la.equals(key)) {
+                        ca++;
+                        la = a.readLine();
+                    }
+                }
+                if (c >= 0) {
+                    while (lb != null && lb.equals(key)) {
+                        cb++;
+                        lb = b.readLine();
+                    }
+                }
+                if (ca > cb) {
+                    r[cb > 0 ? 0 : 1] += cb > 0 ? ca - cb : ca;
+                } else if (cb > ca) {
+                    r[ca > 0 ? 2 : 3] += ca > 0 ? cb - ca : cb;
+                }
+            }
+            return r;
+        }
+    }
+
     /** Lines of {@code a} left over after pairing off equal lines with {@code b} ({@code comm -23 a b}). */
     public static final class Surplus implements Closeable {
         private final BufferedReader a;

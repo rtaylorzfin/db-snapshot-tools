@@ -170,4 +170,19 @@ public class ChurnRulesTest {
         assertEquals("include", ChurnColumns.loadRegistry("zfin").directive("public.sequence_feature_chromosome_location_generated", "sfclg_fdb_db_id"));
         assertEquals("same-db", ChurnColumns.loadRegistry("zfin").directive("public.pheno_term_fast_search", "ptfs_psg_id"));
     }
+
+    @Test
+    public void sameDbLeftOutListsOnlyThoseColumnsAndOnlyAcrossDatabases() throws Exception {
+        String reg = "public.t same-db a,b\npublic.t exclude c\n";
+        java.util.List<String> excluded = java.util.List.of("a", "c", "x");
+        assertTrue(rules(reg).sameDbLeftOut("public.t", excluded).isEmpty());
+        assertEquals(java.util.List.of("a"), rules(reg).acrossDatabases(true).sameDbLeftOut("public.t", excluded));
+    }
+
+    @Test
+    public void theColumnSeamDecidesHowAMeaningfulColumnEntersTheHash() {
+        assertEquals("ROW(\"a\",\"b\")", SnapshotRunner.rowExpr("public.t", java.util.List.of("a", "b"), ColumnSql.PLAIN));
+        assertEquals("ROW(lookup(public.t.a),lookup(public.t.b))", SnapshotRunner.rowExpr("public.t", java.util.List.of("a", "b"),
+                (table, col) -> "lookup(" + table + "." + col + ")"));
+    }
 }

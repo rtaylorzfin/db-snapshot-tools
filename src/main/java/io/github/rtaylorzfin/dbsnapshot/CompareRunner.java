@@ -34,7 +34,8 @@ import java.util.TreeMap;
 public class CompareRunner {
     public static final String COMPARISON = "comparison.csv";
     static final String CHURN_HEADER = "schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
-            + "real_rows_added,real_rows_removed,excluded_cols,status";
+            + "real_rows_added,real_rows_removed,excluded_cols,status,"
+            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without";
     static final String COUNTS_HEADER = "schema_name,table_name,before_count,after_count,delta,real_status,excluded_cols,status";
 
     /** One line of summary.csv. */
@@ -57,6 +58,10 @@ public class CompareRunner {
         String excluded;
         String status;       // added | removed | changed | unchanged
         Long rowsAdded, rowsRemoved, realAdded, realRemoved;
+        /** Of the real added / removed rows: extra or missing copies of rows that exist on both sides, versus content on one side only. */
+        Long dupRemoved, lostRemoved, dupAdded, newAdded;
+        /** Columns left out of the comparison only because of --across-databases (registry same-db lines); "" if none. */
+        String judgedWithout = "";
 
         long total() {
             if (realAdded != null) {
@@ -114,7 +119,15 @@ public class CompareRunner {
         return a.compareTo(b);
     }
 
-    public void run() throws IOException {
+    public Verdict run() throws IOException {
+        try {
+            return compare();
+        } finally {
+            Perms.openUp(outDir);
+        }
+    }
+
+    private Verdict compare() throws IOException {
         Map<String, Snap> bs = readSummary(before);
         Map<String, Snap> as = readSummary(after);
         String bMode = SnapshotRunner.readMode(before);
@@ -132,13 +145,15 @@ public class CompareRunner {
                     + ", after: " + describe(aReg) + "), so their real hashes leave out different columns and cannot be compared."
                     + " Retake one of them with the same --registry.");
         }
+        Map<String, String> sameDb = SnapshotRunner.readSameDbLeftOut(after);
+        sameDb.putAll(SnapshotRunner.readSameDbLeftOut(before));
         out.println("Churn mode: " + bMode + (bMode.equals(SnapshotRunner.MODE_ACROSS_DATABASES)
                 ? " (registry 'same-db' columns are left out of the real hash)" : ""));
         boolean churn = Files.isDirectory(before.resolve(SnapshotRunner.HASHES))
                 && Files.isDirectory(after.resolve(SnapshotRunner.HASHES));
         boolean rowsPossible = writeRows && churn && Files.isDirectory(before.resolve(SnapshotRunner.ROWS))
                 && Files.isDirectory(after.resolve(SnapshotRunner.ROWS));
-        Files.createDirectories(outDir);
+        Perms.createDirectories(outDir);
         Path rowsOut = outDir.resolve(SnapshotRunner.ROWS);
 
         TreeMap<String, Snap> keys = new TreeMap<>(CompareRunner::compareNames);
@@ -157,6 +172,8 @@ public class CompareRunner {
             r.after = a == null ? null : a.count;
             r.delta = (a == null ? 0 : a.count) - (b == null ? 0 : b.count);
             r.excluded = a != null ? a.excluded : b.excluded;
+            String jb = sameDb.get(k);
+            r.judgedWithout = jb == null ? "" : jb.replace(',', ';');
             if (b == null || a == null) {
                 r.realStatus = "changed";
             } else if (!(b.hasReal && a.hasReal) || !b.excluded.equals(a.excluded)) {
@@ -187,13 +204,108 @@ public class CompareRunner {
             for (Row r : sorted) {
                 if (churn) {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.rowsAdded, r.rowsRemoved,
-                            r.realAdded, r.realRemoved, r.excluded, r.status);
+                            r.realAdded, r.realRemoved, r.excluded, r.status,
+                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout);
                 } else {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.realStatus, r.excluded, r.status);
                 }
             }
         }
         summarize(sorted, churn, csv, rowsPossible, rowsOut);
+        Verdict v = Verdict.of(sorted, churn);
+        out.println();
+        out.println(v.line);
+        return v;
+    }
+
+    private static Object blank(Long v) {
+        return v == null ? "" : v;
+    }
+
+    /** The one-line outcome of a comparison, for a person to read. */
+    public static final class Verdict {
+        /** True when content was added or lost, or could not be determined. */
+        public final boolean contentChanged;
+        public final String line;
+
+        Verdict(boolean contentChanged, String line) {
+            this.contentChanged = contentChanged;
+            this.line = line;
+        }
+
+        static Verdict of(List<Row> rows, boolean churn) {
+            List<String> changed = new ArrayList<>();
+            List<String> unknown = new ArrayList<>();
+            List<String> dupRemoved = new ArrayList<>();
+            List<String> dupAdded = new ArrayList<>();
+            long dupRemovedTotal = 0;
+            long dupAddedTotal = 0;
+            long total = rows.size();
+            boolean anyJudged = false;
+            for (Row r : rows) {
+                String fqn = r.schema + "." + r.table;
+                if (r.status.equals("unchanged")) {
+                    continue;
+                }
+                if (!r.judgedWithout.isEmpty()) {
+                    anyJudged = true;
+                }
+                if (!churn) {
+                    unknown.add(fqn);
+                } else if (r.newAdded == null) {
+                    unknown.add(fqn);
+                } else if (r.lostRemoved + r.newAdded > 0) {
+                    changed.add(fqn + " (" + (r.newAdded > 0 ? "+" + String.format(java.util.Locale.US, "%,d", r.newAdded) + " added" : "")
+                            + (r.newAdded > 0 && r.lostRemoved > 0 ? ", " : "")
+                            + (r.lostRemoved > 0 ? "-" + String.format(java.util.Locale.US, "%,d", r.lostRemoved) + " lost" : "") + ")");
+                } else {
+                    if (r.dupRemoved > 0) {
+                        dupRemoved.add(fqn + judged(r));
+                        dupRemovedTotal += r.dupRemoved;
+                    }
+                    if (r.dupAdded > 0) {
+                        dupAdded.add(fqn + judged(r));
+                        dupAddedTotal += r.dupAdded;
+                    }
+                }
+            }
+            if (!churn) {
+                if (unknown.isEmpty()) {
+                    return new Verdict(false, "VERDICT: no table changed (counts and content hashes only; snapshots have no hashes/)");
+                }
+                return new Verdict(true, "VERDICT: not determined, the snapshots have no hashes/ (counts and content hashes only); "
+                        + unknown.size() + " of " + total + " tables differ: " + list(unknown));
+            }
+            StringBuilder sb = new StringBuilder("VERDICT: ");
+            if (changed.isEmpty() && unknown.isEmpty()) {
+                sb.append(anyJudged ? "no content added or lost at the level compared" : "no content added or lost");
+                if (dupRemovedTotal > 0) {
+                    sb.append(String.format(java.util.Locale.US, "; %,d duplicate %s removed (%s)", dupRemovedTotal, dupRemovedTotal == 1 ? "copy" : "copies", list(dupRemoved)));
+                }
+                if (dupAddedTotal > 0) {
+                    sb.append(String.format(java.util.Locale.US, "; %,d duplicate %s added (%s)", dupAddedTotal, dupAddedTotal == 1 ? "copy" : "copies", list(dupAdded)));
+                }
+                return new Verdict(false, sb.toString());
+            }
+            if (!changed.isEmpty()) {
+                sb.append("content changed in ").append(changed.size()).append(changed.size() == 1 ? " table: " : " tables: ").append(list(changed));
+            }
+            if (!unknown.isEmpty()) {
+                sb.append(changed.isEmpty() ? "" : "; ").append("could not be determined for ").append(unknown.size())
+                        .append(unknown.size() == 1 ? " table: " : " tables: ").append(list(unknown));
+            }
+            return new Verdict(true, sb.toString());
+        }
+
+        private static String judged(Row r) {
+            return r.judgedWithout.isEmpty() ? "" : ", judged without " + r.judgedWithout.replace(";", ", ");
+        }
+
+        private static String list(List<String> names) {
+            int max = 5;
+            return names.size() <= max ? String.join(", ", names)
+                    : String.join(", ", names.subList(0, max)) + " and " + (names.size() - max) + " more";
+        }
     }
 
     private static Reader open(Path p) throws IOException {
@@ -215,6 +327,54 @@ public class CompareRunner {
     }
 
     private void fillChurn(Row r) throws IOException {
+        fillCounts(r);
+        classify(r);
+    }
+
+    /** Splits the real churn into duplicate copies and content, from the sorted hash files. */
+    private void classify(Row r) throws IOException {
+        String fqn = r.schema + "." + r.table;
+        switch (r.status) {
+            case "added":
+                r.dupRemoved = 0L;
+                r.lostRemoved = 0L;
+                r.dupAdded = 0L;
+                r.newAdded = r.after == null ? 0 : r.after;
+                return;
+            case "removed":
+                r.dupRemoved = 0L;
+                r.lostRemoved = r.before == null ? 0 : r.before;
+                r.dupAdded = 0L;
+                r.newAdded = 0L;
+                return;
+            case "unchanged":
+                r.dupRemoved = 0L;
+                r.lostRemoved = 0L;
+                r.dupAdded = 0L;
+                r.newAdded = 0L;
+                return;
+            default:
+        }
+        if (r.realStatus.equals("unchanged")) {   // only churn columns moved
+            r.dupRemoved = 0L;
+            r.lostRemoved = 0L;
+            r.dupAdded = 0L;
+            r.newAdded = 0L;
+            return;
+        }
+        boolean noExcl = r.excluded == null || r.excluded.isEmpty();
+        String ext = noExcl ? "md5" : "real.md5";
+        if (r.realStatus.equals("changed") && bothExist(fqn, ext)) {
+            long[] c = SortedMerge.classify(open(before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)),
+                    open(after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)));
+            r.dupRemoved = c[0];
+            r.lostRemoved = c[1];
+            r.dupAdded = c[2];
+            r.newAdded = c[3];
+        }
+    }
+
+    private void fillCounts(Row r) throws IOException {
         String fqn = r.schema + "." + r.table;
         boolean noExcl = r.excluded == null || r.excluded.isEmpty();
         switch (r.status) {
@@ -281,7 +441,7 @@ public class CompareRunner {
             if (!wanted.hasNext()) {
                 return;
             }
-            Files.createDirectories(target.getParent());
+            Perms.createDirectories(target.getParent());
             try (BufferedWriter w = Files.newBufferedWriter(target, StandardCharsets.ISO_8859_1);
                  Reader in = open(rows)) {
                 SortedMerge.selectRows(wanted, in, w);
@@ -303,12 +463,15 @@ public class CompareRunner {
         int n = 0;
         if (churn) {
             out.println("=== Top 40 real row churn (raw where real is n/a), changed/added/removed only ===");
-            out.printf("  %-52s %11s %11s %11s %11s %9s  %s%n", "table", "real_added", "real_removed", "raw_added", "raw_removed", "delta", "status");
+            out.printf("  %-52s %11s %11s %11s %11s %9s %10s %10s %10s %10s  %s%n", "table", "real_added", "real_removed", "raw_added", "raw_removed", "delta",
+                    "dup_rm", "lost", "dup_add", "new", "status / judged without");
             for (Row r : rows) {
                 if (!r.status.equals("unchanged") && ++n <= 40) {
-                    out.printf("  %-52s %11s %11s %11s %11s %+9d  %s%n", r.schema + "." + r.table,
+                    out.printf("  %-52s %11s %11s %11s %11s %+9d %10s %10s %10s %10s  %s%n", r.schema + "." + r.table,
                             r.realAdded == null ? "n/a" : r.realAdded, r.realRemoved == null ? "n/a" : r.realRemoved,
-                            r.rowsAdded == null ? "" : r.rowsAdded, r.rowsRemoved == null ? "" : r.rowsRemoved, r.delta, r.status);
+                            r.rowsAdded == null ? "" : r.rowsAdded, r.rowsRemoved == null ? "" : r.rowsRemoved, r.delta,
+                            blank(r.dupRemoved), blank(r.lostRemoved), blank(r.dupAdded), blank(r.newAdded),
+                            r.status + (r.judgedWithout.isEmpty() ? "" : "  (judged without " + r.judgedWithout + ")"));
                 }
             }
         } else {
@@ -324,7 +487,13 @@ public class CompareRunner {
         out.println();
         out.println("wrote comparison CSV: " + csv);
         if (churn) {
-            out.println("(with exact raw + real rows_added / rows_removed churn columns)");
+            out.println("(with exact raw + real rows_added / rows_removed churn columns, and the split of the real churn:");
+            out.println(" dup_rm / dup_add = extra copies of a row that exists on both sides removed / added;");
+            out.println(" lost / new = rows whose content is only in before / only in after)");
+            if (rows.stream().anyMatch(r -> !r.judgedWithout.isEmpty() && !r.status.equals("unchanged"))) {
+                out.println("(\"judged without\": --across-databases left these columns out of the comparison, so rows that differ only in them");
+                out.println(" look identical and can pair off as duplicates; see the README)");
+            }
         }
         if (rowsPossible) {
             long tables = 0;

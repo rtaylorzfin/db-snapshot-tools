@@ -98,6 +98,19 @@ public class ChurnRules {
         return rules;
     }
 
+    /** The excluded columns of this table that are left out only because of a same-db line (in across-databases mode). */
+    public List<String> sameDbLeftOut(String schemaTable, List<String> excluded) {
+        List<String> out = new ArrayList<>();
+        if (acrossDatabases) {
+            for (String c : excluded) {
+                if (SAME_DB.equals(directive(schemaTable, c))) {
+                    out.add(c);
+                }
+            }
+        }
+        return out;
+    }
+
     /** "exclude", "include", "same-db" or null. */
     public String directive(String schemaTable, String column) {
         return directives.get(schemaTable + "|" + column);

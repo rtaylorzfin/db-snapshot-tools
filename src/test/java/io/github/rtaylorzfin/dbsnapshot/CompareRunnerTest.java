@@ -65,9 +65,10 @@ public class CompareRunnerTest {
         List<String> csv = compare(b, a, out, true);
 
         assertEquals("schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
-                + "real_rows_added,real_rows_removed,excluded_cols,status", csv.get(0));
-        assertEquals("changed table sorts first", "public,t,3,3,0,3,3,1,1,id,changed", csv.get(1));
-        assertEquals("public,same,2,2,0,0,0,0,0,,unchanged", csv.get(2));
+                + "real_rows_added,real_rows_removed,excluded_cols,status,"
+                + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without", csv.get(0));
+        assertEquals("changed table sorts first", "public,t,3,3,0,3,3,1,1,id,changed,0,1,0,1,", csv.get(1));
+        assertEquals("public,same,2,2,0,0,0,0,0,,unchanged,0,0,0,0,", csv.get(2));
         assertEquals("id\tname\n14\tdelta\n", read(out.resolve("rows/public.t.added.tsv")));
         assertEquals("id\tname\n3\tgamma\n", read(out.resolve("rows/public.t.removed.tsv")));
         assertFalse(Files.exists(out.resolve("rows/public.same.added.tsv")));
@@ -83,7 +84,7 @@ public class CompareRunnerTest {
                 "rows/public.d.rows.tsv", "real_hash\tv\naa\tsame\n");
         Path out = tmp.getRoot().toPath().resolve("out");
         List<String> csv = compare(b, a, out, true);
-        assertEquals("public,d,2,1,-1,0,1,0,1,,changed", csv.get(1));
+        assertEquals("public,d,2,1,-1,0,1,0,1,,changed,1,0,0,0,", csv.get(1));
         assertEquals("v\nsame\n", read(out.resolve("rows/public.d.removed.tsv")));
         assertFalse(Files.exists(out.resolve("rows/public.d.added.tsv")));
     }
@@ -98,8 +99,8 @@ public class CompareRunnerTest {
                 "rows/public.new.rows.tsv", "real_hash\tv\nn1\tfresh\n");
         Path out = tmp.getRoot().toPath().resolve("out");
         List<String> csv = compare(b, a, out, true);
-        assertEquals("public,gone,2,,-2,0,2,0,2,,removed", csv.get(1));
-        assertEquals("public,new,,1,1,1,0,1,0,,added", csv.get(2));
+        assertEquals("public,gone,2,,-2,0,2,0,2,,removed,0,2,0,0,", csv.get(1));
+        assertEquals("public,new,,1,1,1,0,1,0,,added,0,0,0,1,", csv.get(2));
         assertEquals("v\none\ntwo\n", read(out.resolve("rows/public.gone.removed.tsv")));
         assertEquals("v\nfresh\n", read(out.resolve("rows/public.new.added.tsv")));
     }
@@ -109,7 +110,7 @@ public class CompareRunnerTest {
         Path b = snapshot("b", "public,t,1,x,id,r1\n", "hashes/public.t.md5", "a\n", "hashes/public.t.real.md5", "k\n");
         Path a = snapshot("a", "public,t,1,y,id;ts,r2\n", "hashes/public.t.md5", "b\n", "hashes/public.t.real.md5", "k\n");
         List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), true);
-        assertEquals("public,t,1,1,0,1,1,,,id;ts,changed", csv.get(1));
+        assertEquals("public,t,1,1,0,1,1,,,id;ts,changed,,,,,", csv.get(1));
     }
 
     @Test
@@ -239,6 +240,113 @@ public class CompareRunnerTest {
         write(b.resolve("registry.txt"), "name=zfin\nsha256=abc123\n");
         write(a.resolve("registry.txt"), "name=/tmp/copy.tsv\nsha256=abc123\n");
         assertEquals(2, compare(b, a, tmp.getRoot().toPath().resolve("out"), true).size());
+    }
+
+    private static String lines(String key, int n) {
+        return (key + "\n").repeat(n);
+    }
+
+    private String verdictOf(Path b, Path a) throws IOException {
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        new CompareRunner(b, a, tmp.newFolder().toPath().resolve("o"), true, new PrintStream(console)).run();
+        String[] l = console.toString().trim().split("\n");
+        return l[l.length - 1];
+    }
+
+    @Test
+    public void realChurnIsSplitIntoDuplicateCopiesAndContent() throws IOException {
+        Path b = snapshot("b", "public,t,6,x,,x\n",
+                "hashes/public.t.md5", lines("k1", 3) + "k2\nk3\nk5\n");
+        Path a = snapshot("a", "public,t,4,y,,y\n",
+                "hashes/public.t.md5", "k1\nk5\n" + lines("k4", 2));
+        List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), false);
+        assertTrue(csv.get(0).endsWith(",dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without"));
+        // k1 lost 2 of 3 copies (duplicate), k2 and k3 are gone (content lost), k4 x2 is new content
+        assertEquals("public,t,6,4,-2,2,4,2,4,,changed,2,2,0,2,", csv.get(1));
+        assertEquals("VERDICT: content changed in 1 table: public.t (+2 added, -2 lost)", verdictOf(b, a));
+    }
+
+    @Test
+    public void onlyDuplicateCopiesMeansNoContentChange() throws IOException {
+        Path b = snapshot("b", "public,t,4,x,,x\n", "hashes/public.t.md5", lines("a", 3) + "b\n");
+        Path a = snapshot("a", "public,t,2,y,,y\n", "hashes/public.t.md5", "a\nb\n");
+        assertEquals("VERDICT: no content added or lost; 2 duplicate copies removed (public.t)", verdictOf(b, a));
+        assertEquals("VERDICT: no content added or lost; 2 duplicate copies added (public.t)", verdictOf(a, b));
+        Path same = snapshot("same", "public,t,2,y,,y\n", "hashes/public.t.md5", "a\nb\n");
+        assertEquals("VERDICT: no content added or lost", verdictOf(a, same));
+    }
+
+    @Test
+    public void aTableAddedOrRemovedIsContentChange() throws IOException {
+        Path b = snapshot("b", "public,t,1,x,,x\n", "hashes/public.t.md5", "a\n");
+        Path a = snapshot("a", "public,t,1,x,,x\npublic,u,3,z,,z\n", "hashes/public.t.md5", "a\n", "hashes/public.u.md5", "1\n2\n3\n");
+        assertEquals("VERDICT: content changed in 1 table: public.u (+3 added)", verdictOf(b, a));
+        assertEquals("VERDICT: content changed in 1 table: public.u (-3 lost)", verdictOf(a, b));
+    }
+
+    @Test
+    public void withoutHashesTheVerdictSaysItCannotTell() throws IOException {
+        Path b = tmp.getRoot().toPath().resolve("b");
+        Path a = tmp.getRoot().toPath().resolve("a");
+        write(b.resolve("summary.csv"), SnapshotRunner.SUMMARY_HEADER + "\npublic,t,5,x,,x\n");
+        write(a.resolve("summary.csv"), SnapshotRunner.SUMMARY_HEADER + "\npublic,t,9,y,,y\n");
+        assertTrue(verdictOf(b, a).startsWith("VERDICT: not determined, the snapshots have no hashes/"));
+        assertEquals("VERDICT: no table changed (counts and content hashes only; snapshots have no hashes/)", verdictOf(b, b));
+    }
+
+    @Test
+    public void expectNoContentChangeDecidesTheExitStatus() throws IOException {
+        Path lost = snapshot("lost", "public,t,2,x,,x\n", "hashes/public.t.md5", "a\nb\n");
+        Path less = snapshot("less", "public,t,1,y,,y\n", "hashes/public.t.md5", "a\n");
+        Path dups = snapshot("dups", "public,t,3,x,,x\n", "hashes/public.t.md5", "a\na\nb\n");
+        Path out = tmp.getRoot().toPath().resolve("out");
+        java.util.function.BiFunction<Path[], Boolean, Integer> run = (p, expect) -> {
+            java.util.List<String> args = new java.util.ArrayList<>(List.of("--before", p[0].toString(), "--after", p[1].toString(), "--out", out.toString()));
+            if (expect) {
+                args.add("--expect-no-content-change");
+            }
+            return CompareCli.run(args.toArray(new String[0]), java.util.Map.of(), new PrintStream(new ByteArrayOutputStream()), new PrintStream(new ByteArrayOutputStream()));
+        };
+        assertEquals("content lost, flag given", Integer.valueOf(1), run.apply(new Path[]{lost, less}, true));
+        assertEquals("content lost, no flag: information, not a test", Integer.valueOf(0), run.apply(new Path[]{lost, less}, false));
+        assertEquals("only duplicate copies, flag given", Integer.valueOf(0), run.apply(new Path[]{dups, lost}, true));
+    }
+
+    @Test
+    public void acrossDatabasesVerdictAdmitsWhatItCouldNotSee() throws IOException {
+        // ptfs-like table: with the same-db id left out, a row lost from one statement pairs off with another
+        Path b = snapshot("b", "public.t,3,x,ptfs_psg_id,x\n".replace("public.t,", "public,t,"),
+                "hashes/public.t.md5", "r1\nr2\nr3\n", "hashes/public.t.real.md5", lines("k", 199) + "j\n");
+        Path a = snapshot("a", "public,t,3,y,ptfs_psg_id,y\n",
+                "hashes/public.t.md5", "s1\ns2\ns3\n", "hashes/public.t.real.md5", "k\nj\n");
+        for (Path d : new Path[]{b, a}) {
+            write(d.resolve("mode.txt"), "across-databases\n");
+            write(d.resolve("registry.txt"), "name=zfin\nsha256=abc\nsame_db_left_out=public.t:ptfs_psg_id\n");
+        }
+        List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), false);
+        assertTrue(csv.get(1), csv.get(1).endsWith(",198,0,0,0,ptfs_psg_id"));
+        assertEquals("VERDICT: no content added or lost at the level compared; 198 duplicate copies removed (public.t, judged without ptfs_psg_id)",
+                verdictOf(b, a));
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve("out3"), false, new PrintStream(console)).run();
+        assertTrue(console.toString().contains("judged without ptfs_psg_id"));
+        // the same data from a same-db pair carries no such qualification
+        Path b2 = snapshot("b2", "public,t,3,x,ptfs_psg_id,x\n", "hashes/public.t.md5", "r1\nr2\nr3\n", "hashes/public.t.real.md5", lines("k", 199) + "j\n");
+        Path a2 = snapshot("a2", "public,t,3,y,ptfs_psg_id,y\n", "hashes/public.t.md5", "s1\ns2\ns3\n", "hashes/public.t.real.md5", "k\nj\n");
+        assertEquals("VERDICT: no content added or lost; 198 duplicate copies removed (public.t)", verdictOf(b2, a2));
+    }
+
+    @Test
+    public void outputIsWritableByTheGroupIncludingNewParents() throws IOException {
+        Path b = snapshot("b", "public,t,2,x,,x\n", "hashes/public.t.md5", "a\nb\n", "rows/public.t.rows.tsv", "real_hash\tv\na\t1\nb\t2\n");
+        Path a = snapshot("a", "public,t,1,y,,y\n", "hashes/public.t.md5", "a\n", "rows/public.t.rows.tsv", "real_hash\tv\na\t1\n");
+        Path out = tmp.getRoot().toPath().resolve("deep/er/out");
+        compare(b, a, out, true);
+        for (Path d : new Path[]{tmp.getRoot().toPath().resolve("deep"), tmp.getRoot().toPath().resolve("deep/er"), out, out.resolve("rows")}) {
+            assertTrue(d + " should be group writable", Files.getPosixFilePermissions(d).contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE));
+        }
+        assertTrue(Files.getPosixFilePermissions(out.resolve("comparison.csv")).contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE));
+        assertTrue(Files.getPosixFilePermissions(out.resolve("rows/public.t.removed.tsv")).contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE));
     }
 
     @Test
