@@ -8,8 +8,19 @@ import static org.junit.Assert.*;
 
 public class ChurnRulesTest {
 
-    private static ChurnRules rules(String registry) throws Exception {
-        return ChurnRules.parse(new StringReader(registry));
+    /** Rules from a YAML body; the header is added so tests only show the tables. */
+    private static ChurnRules rules(String tables) throws Exception {
+        return ChurnRules.parse(new StringReader("version: 1\ntables:\n" + tables), "test.yaml");
+    }
+
+    private static String error(String yaml) throws Exception {
+        try {
+            ChurnRules.parse(new StringReader(yaml), "bad.yaml");
+            fail("expected an error for: " + yaml);
+            return null;
+        } catch (UsageException e) {
+            return e.getMessage();
+        }
     }
 
     @Test
@@ -30,7 +41,7 @@ public class ChurnRulesTest {
 
     @Test
     public void registryExcludeAddsAndIncludeRescues() throws Exception {
-        ChurnRules r = rules("public.t exclude load_name,batch\npublic.t include other_id # keep this one\n");
+        ChurnRules r = rules("  public.t:\n    exclude: [load_name, batch]\n    include: [other_id]   # keep this one\n");
         assertTrue(r.isChurn("public.t", "load_name", "text", false));
         assertTrue(r.isChurn("public.t", "batch", "text", false));
         assertFalse(r.isChurn("public.t", "other_id", "integer", false));
@@ -39,21 +50,72 @@ public class ChurnRulesTest {
 
     @Test
     public void includeBeatsExcludeAndAutoRules() throws Exception {
-        ChurnRules r = rules("public.t exclude col\npublic.t include col\n");
+        ChurnRules r = rules("  public.t:\n    include: [col]\n");
         assertFalse(r.isChurn("public.t", "col", "text", false));
-        r = rules("public.t include created_at\n");
+        r = rules("  public.t:\n    include: [created_at]\n");
         assertFalse("include beats the date rule", r.isChurn("public.t", "created_at", "timestamp without time zone", false));
-        // the same column listed both ways: the later line wins
-        r = rules("public.t include col\npublic.t exclude col\n");
-        assertTrue(r.isChurn("public.t", "col", "text", false));
     }
 
     @Test
-    public void registrySyntax() throws Exception {
-        ChurnRules r = rules("# comment only\n\n   \npublic.t\texclude\ta,b   # trailing comment\nbadline exclude\n");
+    public void aColumnUnderTwoRuleTypesIsAnErrorNotAGuess() throws Exception {
+        String m = error("version: 1\ntables:\n  public.t:\n    exclude: [col]\n    include: [col]\n");
+        assertEquals("bad.yaml:5: public.t.col is listed under exclude and include", m);
+        assertTrue(error("version: 1\ntables:\n  public.t:\n    exclude: [col, col]\n").contains("exclude twice"));
+    }
+
+    @Test
+    public void yamlSyntaxCommentsAndBlockLists() throws Exception {
+        ChurnRules r = rules("# comment\n  public.t:   # trailing\n    exclude:\n      - a\n      - b\n    same-db: [c]\n");
         assertEquals("exclude", r.directive("public.t", "a"));
         assertEquals("exclude", r.directive("public.t", "b"));
-        assertNull(r.directive("badline", "exclude"));
+        assertEquals("same-db", r.directive("public.t", "c"));
+        assertNull(r.directive("public.t", "d"));
+        assertNull(rules("").directive("public.t", "a"));
+    }
+
+    @Test
+    public void strictParsingNamesTheFileAndLine() throws Exception {
+        assertEquals("bad.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude, include or same-db)",
+                error("version: 1\ntables:\n  public.t:\n    include: [a]\n    exlcude: [b]\n"));
+        assertEquals("bad.yaml:4: public.t exclude: expected a list of column names, e.g. [col1, col2]",
+                error("version: 1\ntables:\n  public.t:\n    exclude: col\n"));
+        assertEquals("bad.yaml:1: unsupported version '2' (this tool reads version: 1)", error("version: 2\ntables:\n"));
+        assertTrue(error("tables:\n  public.t:\n    exclude: [a]\n").contains("missing 'version: 1'"));
+        assertEquals("bad.yaml:3: unknown top-level key 'resolvers' (expected version, tables)",
+                error("version: 1\ntables:\nresolvers: {}\n"));
+        assertEquals("bad.yaml:3: 'marker' is not a schema.table name", error("version: 1\ntables:\n  marker:\n    exclude: [a]\n"));
+        assertEquals("bad.yaml:3: public.t: expected a mapping (key: value)", error("version: 1\ntables:\n  public.t: [a]\n"));
+        assertTrue(error("").contains("empty file"));
+    }
+
+    @Test
+    public void aTabAndADuplicateKeyAreErrors() throws Exception {
+        String tab = error("version: 1\ntables:\n  public.t:\n\texclude: [a]\n");
+        assertTrue(tab, tab.startsWith("bad.yaml:4:") && tab.contains("\\t"));
+        String dup = error("version: 1\ntables:\n  public.t:\n    exclude: [a]\n  public.t:\n    exclude: [b]\n");
+        assertTrue(dup, dup.startsWith("bad.yaml:") && dup.contains("duplicate"));
+    }
+
+    @Test
+    public void aTsvFileIsRefusedWithAPointerToTheYamlFormat() throws Exception {
+        java.nio.file.Path f = java.nio.file.Files.createTempFile("old", ".tsv");
+        try {
+            ChurnColumns.loadRegistry(f.toString());
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("TSV") && e.getMessage().contains("YAML"));
+        } finally {
+            java.nio.file.Files.delete(f);
+        }
+    }
+
+    @Test
+    public void bundledRegistryExcludesTheDbLinkLoadColumns() throws Exception {
+        ChurnRules r = ChurnColumns.loadRegistry("zfin");
+        assertTrue(r.isChurn("public.db_link", "dblink_zdb_id", "text", false));
+        assertTrue(r.isChurn("public.db_link", "dblink_info", "text", false));
+        assertFalse(r.isChurn("public.db_link", "dblink_acc_num", "text", false));
+        assertFalse(r.isChurn("public.db_link", "dblink_linked_recid", "text", false));
     }
 
     @Test
@@ -77,7 +139,7 @@ public class ChurnRulesTest {
 
     @Test
     public void sameDbLineIsIncludedWithinOneDatabaseAndExcludedAcrossDatabases() throws Exception {
-        String reg = "public.ptfs same-db ptfs_psg_id\n";
+        String reg = "  public.ptfs:\n    same-db: [ptfs_psg_id]\n";
         ChurnRules within = rules(reg);
         assertFalse(within.isChurn("public.ptfs", "ptfs_psg_id", "integer", false));
         assertTrue(rules(reg).acrossDatabases(true).isChurn("public.ptfs", "ptfs_psg_id", "integer", false));
@@ -88,27 +150,9 @@ public class ChurnRulesTest {
     @Test
     public void sameDbBeatsAnAutoRuleBothWays() throws Exception {
         // an integer *_id the auto rule would drop: kept within one database, dropped across two either way
-        ChurnRules r = rules("public.t same-db a_id\n");
+        ChurnRules r = rules("  public.t:\n    same-db: [a_id]\n");
         assertFalse(r.isChurn("public.t", "a_id", "integer", false));
         assertTrue(r.acrossDatabases(true).isChurn("public.t", "a_id", "integer", false));
-    }
-
-    @Test
-    public void aLaterLineOverridesSameDb() throws Exception {
-        ChurnRules r = rules("public.t same-db c\npublic.t exclude c\n").acrossDatabases(false);
-        assertTrue(r.isChurn("public.t", "c", "text", false));
-        ChurnRules r2 = rules("public.t same-db c\npublic.t include c\n").acrossDatabases(true);
-        assertFalse(r2.isChurn("public.t", "c", "text", false));
-    }
-
-    @Test
-    public void anUnknownLineTypeIsAnErrorNotSilentlyIgnored() throws Exception {
-        try {
-            rules("public.t samedb c\n");
-            fail();
-        } catch (UsageException e) {
-            assertTrue(e.getMessage().contains("samedb"));
-        }
     }
 
     @Test
@@ -140,9 +184,9 @@ public class ChurnRulesTest {
         ChurnRules zfin = ChurnColumns.loadRegistry("zfin");
         assertEquals("zfin", zfin.registryName());
         assertTrue(zfin.registrySha256().matches("[0-9a-f]{64}"));
-        java.nio.file.Path f = java.nio.file.Files.createTempFile("registry", ".tsv");
+        java.nio.file.Path f = java.nio.file.Files.createTempFile("registry", ".yaml");
         try {
-            byte[] bytes = "public.t exclude load_name\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] bytes = "version: 1\ntables:\n  public.t:\n    exclude: [load_name]\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
             java.nio.file.Files.write(f, bytes);
             ChurnRules r = ChurnColumns.loadRegistry(f.toString());
             assertEquals(f.toString(), r.registryName());
@@ -157,7 +201,7 @@ public class ChurnRulesTest {
     @Test
     public void aMissingRegistryFileIsAUsageError() throws Exception {
         try {
-            ChurnColumns.loadRegistry("/no/such/registry.tsv");
+            ChurnColumns.loadRegistry("/no/such/registry.yaml");
             fail();
         } catch (UsageException e) {
             assertTrue(e.getMessage().contains("registry not found"));
@@ -173,7 +217,7 @@ public class ChurnRulesTest {
 
     @Test
     public void sameDbLeftOutListsOnlyThoseColumnsAndOnlyAcrossDatabases() throws Exception {
-        String reg = "public.t same-db a,b\npublic.t exclude c\n";
+        String reg = "  public.t:\n    same-db: [a, b]\n    exclude: [c]\n";
         java.util.List<String> excluded = java.util.List.of("a", "c", "x");
         assertTrue(rules(reg).sameDbLeftOut("public.t", excluded).isEmpty());
         assertEquals(java.util.List.of("a"), rules(reg).acrossDatabases(true).sameDbLeftOut("public.t", excluded));

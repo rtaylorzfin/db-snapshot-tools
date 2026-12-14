@@ -1,6 +1,5 @@
 package io.github.rtaylorzfin.dbsnapshot;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.Reader;
 import java.util.ArrayList;
@@ -8,6 +7,17 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.error.Mark;
+import org.yaml.snakeyaml.error.MarkedYAMLException;
+import org.yaml.snakeyaml.error.YAMLException;
+import org.yaml.snakeyaml.nodes.MappingNode;
+import org.yaml.snakeyaml.nodes.Node;
+import org.yaml.snakeyaml.nodes.NodeTuple;
+import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.SequenceNode;
 
 /**
  * Which columns are "churn": left out of the meaningful-content (real) hash.
@@ -21,8 +31,8 @@ import java.util.regex.Pattern;
  * <li>a single-column integer primary key, whatever its name;</li>
  * <li>anything the registry lists as {@code exclude} for the table.</li>
  * </ul>
- * Registry lines: {@code <schema.table> exclude|include|same-db col1,col2}, whitespace
- * separated, {@code #} comments. Later lines override earlier ones for the same column.
+ * The registry is a YAML file ({@code version: 1}, then {@code tables:} with {@code exclude},
+ * {@code include} and {@code same-db} column lists per table).
  * {@code same-db} is {@code include} when the two snapshots come from one database and
  * {@code exclude} when they come from two ({@link #acrossDatabases(boolean)}): for ids that
  * are stable across reruns of one database but assigned afresh in each independent load.
@@ -69,33 +79,111 @@ public class ChurnRules {
         return new ChurnRules();
     }
 
-    public static ChurnRules parse(Reader reader) throws IOException {
+    /** Keys allowed under a table, and the only rule types there are. */
+    private static final List<String> RULE_TYPES = List.of(EXCLUDE, INCLUDE, SAME_DB);
+
+    /**
+     * Parse a rules file (YAML, see the README). Strict: an unknown key or rule type, a wrong
+     * {@code version}, a tab, a scalar where a list belongs, a duplicate key or a column named under
+     * two rule types is a {@link UsageException} naming {@code source} and the line. Nothing is guessed.
+     */
+    public static ChurnRules parse(Reader reader, String source) throws IOException {
+        Node root;
+        try {
+            root = new Yaml(new LoaderOptions()).compose(reader);
+        } catch (MarkedYAMLException e) {
+            Mark m = e.getProblemMark() != null ? e.getProblemMark() : e.getContextMark();
+            String problem = e.getProblem() != null ? e.getProblem() : e.getMessage();
+            throw new UsageException(source + (m != null ? ":" + (m.getLine() + 1) : "") + ": " + problem
+                    + (m != null ? " (column " + (m.getColumn() + 1) + ")" : ""));
+        } catch (YAMLException e) {
+            throw new UsageException(source + ": " + e.getMessage());
+        }
+        if (root == null) {
+            throw new UsageException(source + ": empty file; expected 'version: 1' and 'tables:'");
+        }
+        MappingNode top = mapping(root, source, "the file");
+        boolean sawVersion = false;
+        for (NodeTuple t : top.getValue()) {
+            String key = scalar(t.getKeyNode(), source, "a top-level key");
+            switch (key) {
+                case "version":
+                    String v = scalar(t.getValueNode(), source, "version");
+                    if (!v.equals("1")) {
+                        throw error(source, t.getValueNode(), "unsupported version '" + v + "' (this tool reads version: 1)");
+                    }
+                    sawVersion = true;
+                    break;
+                case "tables":
+                    break;
+                default:
+                    throw error(source, t.getKeyNode(), "unknown top-level key '" + key + "' (expected version, tables)");
+            }
+        }
+        if (!sawVersion) {
+            throw error(source, top, "missing 'version: 1'");
+        }
         ChurnRules rules = new ChurnRules();
-        BufferedReader in = new BufferedReader(reader);
-        String line;
-        while ((line = in.readLine()) != null) {
-            int hash = line.indexOf('#');
-            if (hash >= 0) {
-                line = line.substring(0, hash);
-            }
-            line = line.trim();
-            if (line.isEmpty()) {
+        for (NodeTuple t : top.getValue()) {
+            if (!"tables".equals(((ScalarNode) t.getKeyNode()).getValue())) {
                 continue;
             }
-            String[] f = line.split("[ \\t]+");
-            if (f.length < 3) {
-                continue;
+            if (t.getValueNode() instanceof ScalarNode && ((ScalarNode) t.getValueNode()).getValue().isEmpty()) {
+                continue; // "tables:" with nothing under it
             }
-            if (!f[1].equals(EXCLUDE) && !f[1].equals(INCLUDE) && !f[1].equals(SAME_DB)) {
-                throw new UsageException("registry: unknown line type '" + f[1] + "' (expected exclude, include or same-db): " + line);
-            }
-            for (String col : f[2].split(",")) {
-                if (!col.isEmpty()) {
-                    rules.directives.put(f[0] + "|" + col, f[1]);
+            for (NodeTuple tt : mapping(t.getValueNode(), source, "tables").getValue()) {
+                String table = scalar(tt.getKeyNode(), source, "a table name");
+                if (!table.matches("[A-Za-z0-9_]+\\.[A-Za-z0-9_]+")) {
+                    throw error(source, tt.getKeyNode(), "'" + table + "' is not a schema.table name");
+                }
+                Map<String, String> seen = new HashMap<>();
+                for (NodeTuple rt : mapping(tt.getValueNode(), source, table).getValue()) {
+                    String type = scalar(rt.getKeyNode(), source, "a rule type");
+                    if (!RULE_TYPES.contains(type)) {
+                        throw error(source, rt.getKeyNode(), "unknown rule type '" + type + "' for " + table
+                                + " (expected exclude, include or same-db)");
+                    }
+                    if (!(rt.getValueNode() instanceof SequenceNode)) {
+                        throw error(source, rt.getValueNode(), table + " " + type
+                                + ": expected a list of column names, e.g. [col1, col2]");
+                    }
+                    for (Node cn : ((SequenceNode) rt.getValueNode()).getValue()) {
+                        String col = scalar(cn, source, "a column name in " + table + " " + type);
+                        String prev = seen.put(col, type);
+                        if (prev != null) {
+                            throw error(source, cn, table + "." + col + " is listed under " + prev
+                                    + (prev.equals(type) ? " twice" : " and " + type));
+                        }
+                        rules.directives.put(table + "|" + col, type);
+                    }
                 }
             }
         }
         return rules;
+    }
+
+    private static MappingNode mapping(Node n, String source, String what) {
+        if (!(n instanceof MappingNode)) {
+            throw error(source, n, what + ": expected a mapping (key: value)");
+        }
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (NodeTuple t : ((MappingNode) n).getValue()) {
+            if (t.getKeyNode() instanceof ScalarNode && !keys.add(((ScalarNode) t.getKeyNode()).getValue())) {
+                throw error(source, t.getKeyNode(), "duplicate key '" + ((ScalarNode) t.getKeyNode()).getValue() + "' in " + what);
+            }
+        }
+        return (MappingNode) n;
+    }
+
+    private static String scalar(Node n, String source, String what) {
+        if (!(n instanceof ScalarNode)) {
+            throw error(source, n, what + ": expected a plain value");
+        }
+        return ((ScalarNode) n).getValue();
+    }
+
+    private static UsageException error(String source, Node at, String message) {
+        return new UsageException(source + ":" + (at.getStartMark().getLine() + 1) + ": " + message);
     }
 
     /** The excluded columns of this table that are left out only because of a same-db line (in across-databases mode). */

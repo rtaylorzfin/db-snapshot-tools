@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'io.github.rtaylorzfin'
-version = findProperty('releaseVersion') ?: '0.1.0-SNAPSHOT'
+version = findProperty('releaseVersion') ?: '0.2.0-SNAPSHOT'
 
 // ZFIN's containers run Java 21.
 java {
@@ -24,6 +24,7 @@ repositories {
 dependencies {
     implementation 'org.postgresql:postgresql:42.7.8'
     implementation 'org.apache.commons:commons-csv:1.14.1'
+    implementation 'org.yaml:snakeyaml:2.3'
     testImplementation 'junit:junit:4.13.2'
 }
 

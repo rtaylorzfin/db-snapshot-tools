@@ -75,8 +75,8 @@ public class SnapshotRunnerDbTest {
     }
 
     private Path snapshotWithRegistry(String name, boolean across) throws Exception {
-        Path reg = tmp.getRoot().toPath().resolve("registry.tsv");
-        Files.write(reg, (SCHEMA + ".g  same-db  grp\n").getBytes(StandardCharsets.UTF_8));
+        Path reg = tmp.getRoot().toPath().resolve("registry.yaml");
+        Files.write(reg, ("version: 1\ntables:\n  " + SCHEMA + ".g:\n    same-db: [grp]\n").getBytes(StandardCharsets.UTF_8));
         Path dir = tmp.getRoot().toPath().resolve(name);
         SnapshotRunner.Options o = new SnapshotRunner.Options();
         o.outdir = dir;
@@ -116,6 +116,44 @@ public class SnapshotRunnerDbTest {
         } catch (UsageException e) {
             assertTrue(e.getMessage().contains("different modes"));
         }
+    }
+
+    private Path snapshotWithRulesFile(String name, String yaml) throws Exception {
+        Path reg = tmp.getRoot().toPath().resolve(name + ".yaml");
+        Files.write(reg, yaml.getBytes(StandardCharsets.UTF_8));
+        Path dir = tmp.getRoot().toPath().resolve(name);
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.hashes = true;
+        o.registry = reg.toString();
+        new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
+        return dir;
+    }
+
+    /** Like public.db_link: text ids and an info text with a load timestamp, re-created by every load. */
+    @Test
+    public void rowsDifferingOnlyInTheExcludedLoadColumnsCompareAsIdentical() throws Exception {
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".dbl:\n    exclude: [dblink_zdb_id, dblink_info]\n";
+        exec("CREATE TABLE " + SCHEMA + ".dbl (dblink_zdb_id text, dblink_acc_num text, dblink_info text)",
+                "INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-1','NM_1','uncurated: NCBI gene load 2026-12-10 a'),"
+                        + "('ZDB-DBLINK-2','NM_2','uncurated: NCBI gene load 2026-12-10 a')");
+        Path before = snapshotWithRulesFile("dbl-before", rules);
+        exec("DELETE FROM " + SCHEMA + ".dbl",
+                "INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-77','NM_1','uncurated: NCBI gene load 2026-12-11 a'),"
+                        + "('ZDB-DBLINK-78','NM_2','uncurated: NCBI gene load 2026-12-11 a')");
+        Path after = snapshotWithRulesFile("dbl-after", rules);
+        String row = Files.readAllLines(after.resolve("summary.csv")).get(1);
+        assertTrue(row, row.contains("dblink_zdb_id;dblink_info"));
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        new CompareRunner(before, after, tmp.getRoot().toPath().resolve("dbl-out"), false, new PrintStream(console)).run();
+        assertTrue(console.toString(), console.toString().contains("no content added or lost"));
+        // a real difference in a column that still counts is found
+        exec("UPDATE " + SCHEMA + ".dbl SET dblink_acc_num = 'NM_9' WHERE dblink_acc_num = 'NM_2'");
+        Path changed = snapshotWithRulesFile("dbl-changed", rules);
+        console.reset();
+        new CompareRunner(after, changed, tmp.getRoot().toPath().resolve("dbl-out2"), false, new PrintStream(console)).run();
+        assertTrue(console.toString(), console.toString().contains("content changed in 1 table"));
     }
 
     @Test

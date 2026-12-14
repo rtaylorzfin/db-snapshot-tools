@@ -32,7 +32,7 @@ public final class ChurnColumns {
         }
         byte[] bytes;
         if (spec.equals(BUNDLED_ZFIN)) {
-            try (java.io.InputStream in = ChurnColumns.class.getResourceAsStream(RESOURCE_DIR + spec + ".tsv")) {
+            try (java.io.InputStream in = ChurnColumns.class.getResourceAsStream(RESOURCE_DIR + spec + ".yaml")) {
                 if (in == null) {
                     throw new UsageException("bundled registry missing from the jar: " + spec);
                 }
@@ -40,12 +40,16 @@ public final class ChurnColumns {
             }
         } else {
             Path path = Path.of(spec);
+            if (spec.endsWith(".tsv")) {
+                throw new UsageException(spec + ": TSV rules files are no longer read (since 0.2.0); rules files are YAML now, see the README");
+            }
             if (!Files.isRegularFile(path)) {
                 throw new UsageException("registry not found: " + spec + " (a file path, or the bundled name '" + BUNDLED_ZFIN + "')");
             }
             bytes = Files.readAllBytes(path);
         }
-        return ChurnRules.parse(new java.io.StringReader(new String(bytes, StandardCharsets.UTF_8)))
+        String source = spec.equals(BUNDLED_ZFIN) ? "registries/" + spec + ".yaml" : spec;
+        return ChurnRules.parse(new java.io.StringReader(new String(bytes, StandardCharsets.UTF_8)), source)
                 .identity(spec, sha256(bytes));
     }
 
