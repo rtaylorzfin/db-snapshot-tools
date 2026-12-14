@@ -1,0 +1,59 @@
+plugins {
+    id 'java'
+    id 'application'
+    id 'com.gradleup.shadow' version '8.3.6'
+}
+
+group = 'io.github.rtaylorzfin'
+version = findProperty('releaseVersion') ?: '0.1.0-SNAPSHOT'
+
+// ZFIN's containers run Java 21.
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.postgresql:postgresql:42.7.8'
+    implementation 'org.apache.commons:commons-csv:1.14.1'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+application {
+    mainClass = 'io.github.rtaylorzfin.dbsnapshot.Main'
+}
+
+// One self-contained jar with a stable name, so a release URL never changes:
+// .../releases/latest/download/db-snapshot-tools.jar
+shadowJar {
+    archiveBaseName = 'db-snapshot-tools'
+    archiveClassifier = ''
+    archiveVersion = ''
+    mergeServiceFiles()
+    manifest {
+        attributes 'Main-Class': 'io.github.rtaylorzfin.dbsnapshot.Main',
+                   'Implementation-Title': 'db-snapshot-tools',
+                   'Implementation-Version': project.version
+    }
+}
+jar {
+    enabled = true
+    archiveClassifier = 'plain'
+}
+tasks.named('build') { dependsOn tasks.named('shadowJar') }
+
+test {
+    useJUnit()
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat = 'full'
+    }
+}
