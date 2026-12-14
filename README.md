@@ -206,6 +206,30 @@ different parent is. It is right within one database and across databases, and i
 - Snapshots taken with different `--references` settings are refused. Cost on ZFIN: see
   [docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md).
 
+## Natural keys: an updated row, not a loss plus an add
+
+Without a key a row is its content, so "the same link with a changed `dblink_length`" is one row lost and one
+added. Declare a `key:` per table (the columns that say *which* row it is) and it is one **updated** row
+that names the column:
+
+```yaml
+tables:
+  public.db_link:
+    key: [dblink_linked_recid, dblink_acc_num, dblink_fdbcont_zdb_id]
+    exclude: [dblink_zdb_id, dblink_info]
+```
+
+With a key, `compare` classifies each key as unchanged, **updated** (same key, other columns changed: listed in
+`rows/<table>.updated.tsv` with the before and after values, needs `--with-rows` for the values), lost,
+added, or **ambiguous** (a key that is not unique, with several changed rows on a side: reported with all its
+rows in `rows/<table>.ambiguous.tsv`, never guessed). `comparison.csv` gets `key`, `updated` and `ambiguous`
+columns and the verdict says `~1 updated`. A reference to a keyed table stands for its key, so a changed link
+does not move every attribution that points at it. A snapshot keeps `hashes/<table>.key.md5` for each keyed
+table (twice the size of the real hash file). Key columns must count towards the real hash; the two snapshots
+must declare the same key. This is the same idea as ZFIN's `CSVDiff` (key, ignore, compared-but-not-matched),
+which the GO load jobs use for curator workbooks; those stay as they are. See
+[docs/design-natural-keys.md](docs/design-natural-keys.md).
+
 ## Comparing two different databases (`--across-databases`)
 
 Some ids are stable across reruns of one database but are assigned afresh by each independent load.
@@ -247,15 +271,6 @@ Pushing a tag `vX.Y.Z` builds the jar with that version and attaches it to a Git
 (`.github/workflows/ci.yml`). `java -jar db-snapshot-tools.jar --version` prints it.
 
 ## Possible future work
-
-**Natural keys.** Declare a `key:` per table (the columns that say *which* row it is), so that a row
-whose other columns changed is one **update** that names the column (`dblink_length: 1200 -> 1350`),
-not one row lost plus one added. Updated rows would get their own count in `comparison.csv` and a
-`rows/<table>.updated.tsv` with before and after values; a key that is not unique is reported, not
-guessed. Key columns can be references resolved by content, which is what lets `record_attribution`
-be compared against `db_link` without ZFIN's hand-made `CSVMerge` join. ZFIN's `CSVDiff` already does
-this for the GO load jobs' curator workbooks; those stay as they are. See
-[docs/design-natural-keys.md](docs/design-natural-keys.md).
 
 **Run from the dev-stacks orchestrator.** The jar could be the first "z extension", installed and run
 as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names and output directories.

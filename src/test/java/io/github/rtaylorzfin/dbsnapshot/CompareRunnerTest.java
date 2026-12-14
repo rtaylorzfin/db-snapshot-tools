@@ -66,9 +66,9 @@ public class CompareRunnerTest {
 
         assertEquals("schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
                 + "real_rows_added,real_rows_removed,excluded_cols,status,"
-                + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via", csv.get(0));
-        assertEquals("changed table sorts first", "public,t,3,3,0,3,3,1,1,id,changed,0,1,0,1,,,", csv.get(1));
-        assertEquals("public,same,2,2,0,0,0,0,0,,unchanged,0,0,0,0,,,", csv.get(2));
+                + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via,key,updated,ambiguous", csv.get(0));
+        assertEquals("changed table sorts first", "public,t,3,3,0,3,3,1,1,id,changed,0,1,0,1,,,,,,", csv.get(1));
+        assertEquals("public,same,2,2,0,0,0,0,0,,unchanged,0,0,0,0,,,,,,", csv.get(2));
         assertEquals("id\tname\n14\tdelta\n", read(out.resolve("rows/public.t.added.tsv")));
         assertEquals("id\tname\n3\tgamma\n", read(out.resolve("rows/public.t.removed.tsv")));
         assertFalse(Files.exists(out.resolve("rows/public.same.added.tsv")));
@@ -84,7 +84,7 @@ public class CompareRunnerTest {
                 "rows/public.d.rows.tsv", "real_hash\tv\naa\tsame\n");
         Path out = tmp.getRoot().toPath().resolve("out");
         List<String> csv = compare(b, a, out, true);
-        assertEquals("public,d,2,1,-1,0,1,0,1,,changed,1,0,0,0,,,", csv.get(1));
+        assertEquals("public,d,2,1,-1,0,1,0,1,,changed,1,0,0,0,,,,,,", csv.get(1));
         assertEquals("v\nsame\n", read(out.resolve("rows/public.d.removed.tsv")));
         assertFalse(Files.exists(out.resolve("rows/public.d.added.tsv")));
     }
@@ -99,8 +99,8 @@ public class CompareRunnerTest {
                 "rows/public.new.rows.tsv", "real_hash\tv\nn1\tfresh\n");
         Path out = tmp.getRoot().toPath().resolve("out");
         List<String> csv = compare(b, a, out, true);
-        assertEquals("public,gone,2,,-2,0,2,0,2,,removed,0,2,0,0,,,", csv.get(1));
-        assertEquals("public,new,,1,1,1,0,1,0,,added,0,0,0,1,,,", csv.get(2));
+        assertEquals("public,gone,2,,-2,0,2,0,2,,removed,0,2,0,0,,,,,,", csv.get(1));
+        assertEquals("public,new,,1,1,1,0,1,0,,added,0,0,0,1,,,,,,", csv.get(2));
         assertEquals("v\none\ntwo\n", read(out.resolve("rows/public.gone.removed.tsv")));
         assertEquals("v\nfresh\n", read(out.resolve("rows/public.new.added.tsv")));
     }
@@ -110,7 +110,7 @@ public class CompareRunnerTest {
         Path b = snapshot("b", "public,t,1,x,id,r1\n", "hashes/public.t.md5", "a\n", "hashes/public.t.real.md5", "k\n");
         Path a = snapshot("a", "public,t,1,y,id;ts,r2\n", "hashes/public.t.md5", "b\n", "hashes/public.t.real.md5", "k\n");
         List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), true);
-        assertEquals("public,t,1,1,0,1,1,,,id;ts,changed,,,,,,,", csv.get(1));
+        assertEquals("public,t,1,1,0,1,1,,,id;ts,changed,,,,,,,,,,", csv.get(1));
     }
 
     @Test
@@ -263,9 +263,9 @@ public class CompareRunnerTest {
         Path a = snapshot("a", "public,t,4,y,,y\n",
                 "hashes/public.t.md5", "k1\nk5\n" + lines("k4", 2));
         List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), false);
-        assertTrue(csv.get(0).endsWith(",dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via"));
+        assertTrue(csv.get(0).endsWith(",dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via,key,updated,ambiguous"));
         // k1 lost 2 of 3 copies (duplicate), k2 and k3 are gone (content lost), k4 x2 is new content
-        assertEquals("public,t,6,4,-2,2,4,2,4,,changed,2,2,0,2,,,", csv.get(1));
+        assertEquals("public,t,6,4,-2,2,4,2,4,,changed,2,2,0,2,,,,,,", csv.get(1));
         assertEquals("VERDICT: content changed in 1 table: public.t (+2 added, -2 lost)", verdictOf(b, a));
     }
 
@@ -327,7 +327,7 @@ public class CompareRunnerTest {
             write(d.resolve("registry.txt"), "name=zfin\nsha256=abc\nsame_db_left_out=public.t:ptfs_psg_id\n");
         }
         List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), false);
-        assertTrue(csv.get(1), csv.get(1).endsWith(",198,0,0,0,ptfs_psg_id,,"));
+        assertTrue(csv.get(1), csv.get(1).endsWith(",198,0,0,0,ptfs_psg_id,,,,,"));
         assertEquals("VERDICT: no content added or lost at the level compared; 198 duplicate copies removed (public.t [judged without ptfs_psg_id])",
                 verdictOf(b, a));
         ByteArrayOutputStream console = new ByteArrayOutputStream();
@@ -425,7 +425,7 @@ public class CompareRunnerTest {
                 + "public.a (rules differ: v is hashed in before, excluded in after)"));
         assertTrue(v.contentChanged);
         List<String> csv = Files.readAllLines(tmp.getRoot().toPath().resolve("o/comparison.csv"));
-        assertTrue(csv.stream().anyMatch(l -> l.startsWith("public,a,") && l.endsWith("\"rules differ: v is hashed in before, excluded in after\",")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith("public,a,") && l.endsWith("\"rules differ: v is hashed in before, excluded in after\",,,,")));
     }
 
     @Test
@@ -451,5 +451,55 @@ public class CompareRunnerTest {
         } catch (UsageException e) {
             assertTrue(e.getMessage(), e.getMessage().contains("before: catalog on, after: catalog off"));
         }
+    }
+
+    private Path keyedSnapshot(String name, String hash, String keyLines, String rows) throws IOException {
+        Path d = snapshot(name, "public,t,3," + hash + ",," + hash + "\n", "hashes/public.t.md5", "a\nb\n",
+                "hashes/public.t.key.md5", keyLines, "rows/public.t.rows.tsv", rows);
+        write(d.resolve("rules.tsv"), "# catalog=on\n# key.public.t=k\ntable\tcolumn\trole\tsource\treferences\n");
+        return d;
+    }
+
+    @Test
+    public void aKeyedTableReportsUpdatedLostAddedAndAmbiguousApart() throws IOException {
+        String head = "real_hash\tk\tv\tw\n";
+        // keys: K1 same; K2 updated (v changes); K3 lost; K4 added; K5 ambiguous (2 before-rows, 1 after-row, all different)
+        Path b = keyedSnapshot("b", "x", "K1\tr1\nK2\tr2\nK3\tr3\nK5\tr5a\nK5\tr5b\n",
+                head + "r1\t1\ta\tx\nr2\t2\tbefore\ty\nr3\t3\tgone\tz\nr5a\t5\tp\tq\nr5b\t5\tr\ts\n");
+        Path a = keyedSnapshot("a", "y", "K1\tr1\nK2\tr2x\nK4\tr4\nK5\tr5c\n",
+                head + "r1\t1\ta\tx\nr2x\t2\tafter\ty\nr4\t4\tnew\tn\nr5c\t5\tt\tu\n");
+        write(b.resolve("hashes/public.t.real.md5"), "r1\nr2\nr3\nr5a\nr5b\n");
+        write(a.resolve("hashes/public.t.real.md5"), "r1\nr2x\nr4\nr5c\n");
+        Path out = tmp.getRoot().toPath().resolve("o");
+        CompareRunner.Verdict v = new CompareRunner(b, a, out, true, new PrintStream(console)).run();
+        assertTrue(console.toString(), console.toString().contains("VERDICT: content changed in 1 table: public.t (+1 added, -1 lost, ~1 updated, 1 ambiguous key)"));
+        assertTrue(v.contentChanged);
+        List<String> csv = Files.readAllLines(out.resolve("comparison.csv"));
+        assertTrue(csv.get(0), csv.get(0).endsWith(",not_compared,changed_via,key,updated,ambiguous"));
+        assertTrue(csv.get(1), csv.get(1).endsWith(",,,k,1,1"));
+        assertEquals("k\tcolumn\tbefore\tafter\n2\tv\tbefore\tafter\n", new String(Files.readAllBytes(out.resolve("rows/public.t.updated.tsv")), StandardCharsets.ISO_8859_1));
+        assertEquals("real_hash\tk\tv\tw\nr3\t3\tgone\tz\n", new String(Files.readAllBytes(out.resolve("rows/public.t.removed.tsv")), StandardCharsets.ISO_8859_1));
+        assertEquals("real_hash\tk\tv\tw\nr4\t4\tnew\tn\n", new String(Files.readAllBytes(out.resolve("rows/public.t.added.tsv")), StandardCharsets.ISO_8859_1));
+        List<String> amb = Files.readAllLines(out.resolve("rows/public.t.ambiguous.tsv"));
+        assertEquals(List.of("side\treal_hash\tk\tv\tw", "before\tr5a\t5\tp\tq", "before\tr5b\t5\tr\ts", "after\tr5c\t5\tt\tu"), amb);
+    }
+
+    @Test
+    public void extraCopiesOfAKeyedRowAreDuplicateCopiesNotUpdates() throws IOException {
+        Path b = keyedSnapshot("b", "x", "K1\tr1\nK1\tr1\nK1\tr1\nK2\tr2\n", "real_hash\tk\tv\nr1\t1\ta\nr1\t1\ta\nr1\t1\ta\nr2\t2\tb\n");
+        Path a = keyedSnapshot("a", "y", "K1\tr1\nK2\tr2\nK2\tr2\n", "real_hash\tk\tv\nr1\t1\ta\nr2\t2\tb\nr2\t2\tb\n");
+        write(b.resolve("hashes/public.t.real.md5"), "r1\nr1\nr1\nr2\n");
+        write(a.resolve("hashes/public.t.real.md5"), "r1\nr2\nr2\n");
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve("o"), true, new PrintStream(console)).run();
+        assertTrue(console.toString(), console.toString().contains("VERDICT: no content added or lost; 2 duplicate copies removed (public.t); 1 duplicate copy added (public.t)"));
+    }
+
+    @Test
+    public void aKeyThatDiffersBetweenTheSnapshotsMakesTheTableNotCompared() throws IOException {
+        Path b = keyedSnapshot("b", "x", "K1\tr1\n", "real_hash\tk\nr1\t1\n");
+        Path a = keyedSnapshot("a", "y", "K1\tr1x\n", "real_hash\tk\nr1x\t1\n");
+        write(a.resolve("rules.tsv"), "# catalog=on\n# key.public.t=k,v\ntable\tcolumn\trole\tsource\treferences\n");
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve("o"), true, new PrintStream(console)).run();
+        assertTrue(console.toString(), console.toString().contains("not compared (rules differ) in 1 table: public.t (rules differ: key is [k] in before, [k,v] in after)"));
     }
 }

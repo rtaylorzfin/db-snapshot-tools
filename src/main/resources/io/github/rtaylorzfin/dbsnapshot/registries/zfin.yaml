@@ -15,6 +15,8 @@
 #             reruns of ONE database but is assigned afresh by each independent load
 #             (--references=content makes this kind and the flag unnecessary for the columns
 #             it resolves; see docs/design-hash-referenced-row.md)
+#   key:      the columns that identify a row, so a changed row is one "updated" row that names
+#             the column and not one lost plus one added (see docs/design-natural-keys.md)
 #   references: a column that points at another table's key. With --references=content it is
 #             hashed as the content of the row it points at, when that table's key churns.
 #             Foreign keys in the database are found too; an entry here wins over them, and
@@ -45,13 +47,18 @@ tables:
   # timestamp ("uncurated: NCBI gene load 2026-12-11 ...", about 502k rows). Decision: leave
   # both out everywhere. What each link says (the accession, the database, the gene) still
   # counts; which load made it is covered by record_attribution.
+  # key: the columns that say WHICH row this is. With it, a link whose length changed is one updated
+  # row naming the column, not one row lost and one added; a link that was only re-numbered is
+  # unchanged. A reference to this table (record_attribution below) stands for the key.
   public.db_link:
+    key: [dblink_linked_recid, dblink_acc_num, dblink_fdbcont_zdb_id]
     exclude: [dblink_zdb_id, dblink_info]
 
   # What a row is attributed to or active for can be a db_link, whose ZDB-DBLINK- id is
   # re-created by every load. --references=content resolves exactly those (a type whose
   # table's key is excluded); other types stay plain ids.
   public.record_attribution:
+    key: [recattrib_data_zdb_id, recattrib_source_zdb_id, recattrib_source_type]
     references:
       recattrib_data_zdb_id: {via: zfin-object}
   public.zdb_active_data:

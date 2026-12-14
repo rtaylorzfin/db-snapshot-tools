@@ -167,9 +167,27 @@ public class ChurnRules {
                         parseReferences(rt.getValueNode(), source, table, rules);
                         continue;
                     }
+                    if (type.equals("key")) {
+                        if (!(rt.getValueNode() instanceof SequenceNode)) {
+                            throw error(source, rt.getValueNode(), table + " key: expected a list of column names, e.g. [col1, col2]");
+                        }
+                        List<String> key = new ArrayList<>();
+                        for (Node cn : ((SequenceNode) rt.getValueNode()).getValue()) {
+                            String col = scalar(cn, source, "a column name in " + table + " key");
+                            if (key.contains(col)) {
+                                throw error(source, cn, table + " key lists " + col + " twice");
+                            }
+                            key.add(col);
+                        }
+                        if (key.isEmpty()) {
+                            throw error(source, rt.getValueNode(), table + " key: the list is empty");
+                        }
+                        rules.keys.put(table, key);
+                        continue;
+                    }
                     if (!RULE_TYPES.contains(type)) {
                         throw error(source, rt.getKeyNode(), "unknown rule type '" + type + "' for " + table
-                                + " (expected exclude, include, same-db or references)");
+                                + " (expected exclude, include, same-db, references or key)");
                     }
                     if (!(rt.getValueNode() instanceof SequenceNode)) {
                         throw error(source, rt.getValueNode(), table + " " + type
@@ -233,6 +251,13 @@ public class ChurnRules {
             this.table = table;
             this.column = column;
         }
+    }
+
+    private final Map<String, List<String>> keys = new java.util.LinkedHashMap<>();
+
+    /** The natural key the rules file declares for this table, or null. */
+    public List<String> keyOf(String schemaTable) {
+        return keys.get(schemaTable);
     }
 
     private final Map<String, RefSpec> refs = new java.util.LinkedHashMap<>();
@@ -473,6 +498,8 @@ public class ChurnRules {
         public final String table;
         public final List<String> excluded = new ArrayList<>();
         public final List<String> meaningful = new ArrayList<>();
+        /** The natural key columns declared for this table (empty when none). */
+        public List<String> key = new ArrayList<>();
         /** Every column in attnum order, with its role and source. */
         public final List<ColumnInfo> columns = new ArrayList<>();
 

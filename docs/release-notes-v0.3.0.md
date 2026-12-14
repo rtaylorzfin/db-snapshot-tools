@@ -32,3 +32,17 @@ Phase 2: reference-by-content.
   `[may follow from changed rows it references: ...]` in the verdict. `rules --references content`.
 - Snapshots taken in different `--references` modes are refused. The bundled `zfin.yaml` changed (new SHA);
   hashes in id mode are identical to v0.2.0 (identity-checked).
+
+Phase 3: natural keys.
+
+- **`key: [cols]`** per table in the rules file. `compare` reports a keyed table's changes as **updated**
+  (same key, other columns changed; `rows/<table>.updated.tsv` lists the columns with before and after values),
+  lost, added, or **ambiguous** (a non-unique key with several changed rows: reported, not paired). New
+  `comparison.csv` columns `key`, `updated`, `ambiguous`; verdict `~N updated`; updates and ambiguous keys count
+  for `--expect-no-content-change`.
+- Snapshots keep `hashes/<table>.key.md5` for keyed tables. A reference to a keyed table stands for its key.
+  Tables with different keys in the two snapshots are not compared.
+- ZFIN's `zfin.yaml` declares keys for `db_link` and `record_attribution`. Hashes in id mode are unchanged
+  (identity-checked, including `db_link`); a snapshot has the extra key file for those two tables.
+- Acceptance test reproducing CSVDiff's db_link + record_attribution case (lost attribution, re-numbered link
+  unchanged, length change reported as updated).

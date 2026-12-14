@@ -299,12 +299,30 @@ public class SnapshotRunner {
                 plans.put(tc.fqn(), new PlanInfo(plan, ctx));
             }
         }
+        java.util.Map<String, String> header = new java.util.TreeMap<>();
+        header.put("mode", opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB);
+        header.put("references", opt.referencesContent ? "content" : "id");
+        for (ChurnRules.TableColumns tc : cols.values()) {
+            if (tc.key.isEmpty() || (opt.exclude != null && opt.exclude.matcher(tc.fqn()).find())) {
+                continue;
+            }
+            for (String k : tc.key) {
+                ChurnRules.ColumnInfo ci = tc.columns.stream().filter(x -> x.name.equals(k)).findFirst().orElse(null);
+                if (ci == null) {
+                    throw new UsageException(tc.fqn() + " key: no such column: " + k);
+                }
+                if (!tc.meaningful.contains(k)) {
+                    throw new UsageException(tc.fqn() + " key column " + k + " is excluded (" + ci.source
+                            + "): a key must be made of columns that count towards the real hash");
+                }
+            }
+            header.put("key." + tc.fqn(), String.join(",", tc.key));
+        }
         out.println("Rules: " + ChurnColumns.rulesLine(rules.registryName(), rules.registrySha256(), rules.registryOrigin()));
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
         Files.write(opt.outdir.resolve(RULES_FILE),
                 rules.registryBytes() != null ? rules.registryBytes() : NO_RULES_TEXT.getBytes(StandardCharsets.UTF_8));
-        RulesFile.write(opt.outdir, rules, cols.values(), java.util.Map.of("mode", opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB,
-                "references", opt.referencesContent ? "content" : "id"));
+        RulesFile.write(opt.outdir, rules, cols.values(), header);
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder leftOut = new StringBuilder();
@@ -330,7 +348,7 @@ public class SnapshotRunner {
                 List<String> excluded = tc == null ? List.of() : tc.excluded;
                 List<String> meaningful = tc == null ? List.of() : tc.meaningful;
                 PlanInfo pi = plans.get(t.fqn());
-                String[] r = snapshot(t, excluded, meaningful, pi);
+                String[] r = snapshot(t, excluded, meaningful, tc == null ? List.of() : tc.key, pi);
                 out.println("snap   " + t.fqn() + "  (rows=" + r[0] + ")");
                 if (pi != null) {
                     for (References.Ref ref : pi.plan.refs) {
@@ -424,7 +442,7 @@ public class SnapshotRunner {
     }
 
     /** @return {row_count, content_hash, real_hash} */
-    private String[] snapshot(TableRef t, List<String> excluded, List<String> meaningful, PlanInfo pi) throws IOException, SQLException {
+    private String[] snapshot(TableRef t, List<String> excluded, List<String> meaningful, List<String> keyCols, PlanInfo pi) throws IOException, SQLException {
         String realExpr = excluded.isEmpty() ? null : "md5(" + rowExpr(t.fqn(), meaningful, columnSql) + "::text)";
         String with = "";
         String joins = "";
@@ -468,6 +486,19 @@ public class SnapshotRunner {
                 rd.flush();
             }
             realHash = count == 0 ? "" : rd.hexDigest();
+        }
+        if (!keyCols.isEmpty()) {
+            // key_hash <TAB> real_hash, sorted: lets compare tell an updated row from one lost plus one added
+            StringBuilder ke = new StringBuilder("md5(ROW(");
+            for (int i = 0; i < keyCols.size(); i++) {
+                String e = pi != null && pi.plan.expr.containsKey(keyCols.get(i)) ? pi.plan.expr.get(keyCols.get(i)) : "snap_row." + ident(keyCols.get(i));
+                ke.append(i > 0 ? "," : "").append(e);
+            }
+            ke.append(")::text)");
+            try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(hashes.resolve(t.fqn() + ".key.md5")), 1 << 16)) {
+                cm.copyOut("COPY (" + with + "SELECT kh, rh FROM (SELECT " + ke + " AS kh, " + (realExpr != null ? realExpr : "md5(snap_row::text)")
+                        + " AS rh FROM " + q + " snap_row" + joins + ") s ORDER BY kh COLLATE \"C\", rh COLLATE \"C\") TO STDOUT", os);
+            }
         }
         if (opt.rows) {
             String key = realExpr != null ? realExpr : "md5(snap_row::text)";

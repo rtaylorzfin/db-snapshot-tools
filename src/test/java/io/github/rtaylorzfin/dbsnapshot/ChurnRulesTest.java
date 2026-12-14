@@ -75,7 +75,7 @@ public class ChurnRulesTest {
 
     @Test
     public void strictParsingNamesTheFileAndLine() throws Exception {
-        assertEquals("bad.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude, include, same-db or references)",
+        assertEquals("bad.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude, include, same-db, references or key)",
                 error("version: 1\ntables:\n  public.t:\n    include: [a]\n    exlcude: [b]\n"));
         assertEquals("bad.yaml:4: public.t exclude: expected a list of column names, e.g. [col1, col2]",
                 error("version: 1\ntables:\n  public.t:\n    exclude: col\n"));
@@ -297,5 +297,18 @@ public class ChurnRulesTest {
         assertEquals("zfin-object", r.declaredReference("public.zdb_active_data", "zactvd_zdb_id").via);
         assertEquals("public.phenotype_observation_generated.psg_id", r.declaredReference("public.genotype_figure_fast_search", "gffs_psg_id").target);
         assertEquals("public.phenotype_source_generated.pg_id", r.declaredReference("public.genotype_figure_fast_search", "gffs_pg_id").target);
+    }
+
+    @Test
+    public void aKeyIsAListOfColumnsPerTable() throws Exception {
+        ChurnRules r = rules("  public.t:\n    key: [a, b]\n    exclude: [a_id]\n");
+        assertEquals(java.util.List.of("a", "b"), r.keyOf("public.t"));
+        assertNull(r.keyOf("public.u"));
+        assertEquals("bad.yaml:4: public.t key: expected a list of column names, e.g. [col1, col2]", error("version: 1\ntables:\n  public.t:\n    key: a\n"));
+        assertEquals("bad.yaml:4: public.t key lists a twice", error("version: 1\ntables:\n  public.t:\n    key: [a, a]\n"));
+        assertEquals("bad.yaml:4: public.t key: the list is empty", error("version: 1\ntables:\n  public.t:\n    key: []\n"));
+        ChurnRules zfin = ChurnColumns.loadRegistry("zfin");
+        assertEquals(java.util.List.of("dblink_linked_recid", "dblink_acc_num", "dblink_fdbcont_zdb_id"), zfin.keyOf("public.db_link"));
+        assertEquals(java.util.List.of("recattrib_data_zdb_id", "recattrib_source_zdb_id", "recattrib_source_type"), zfin.keyOf("public.record_attribution"));
     }
 }

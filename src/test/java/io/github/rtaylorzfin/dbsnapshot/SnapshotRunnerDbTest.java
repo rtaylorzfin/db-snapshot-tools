@@ -222,8 +222,12 @@ public class SnapshotRunnerDbTest {
     }
 
     private String verdict(Path b, Path a, String out) throws Exception {
+        return verdict(b, a, out, false);
+    }
+
+    private String verdict(Path b, Path a, String out, boolean rows) throws Exception {
         ByteArrayOutputStream console = new ByteArrayOutputStream();
-        new CompareRunner(b, a, tmp.getRoot().toPath().resolve(out), false, new PrintStream(console)).run();
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve(out), rows, new PrintStream(console)).run();
         return console.toString();
     }
 
@@ -311,7 +315,7 @@ public class SnapshotRunnerDbTest {
         // record_attribution: B of L1 lost, and L3's attribution moved with its link (explained, not a separate finding)
         assertTrue(v, v.contains(SCHEMA + ".ra [may follow from changed rows it references: data_zdb_id -> " + SCHEMA + ".dbl] (+1 added, -2 lost)"));
         List<String> csv = Files.readAllLines(tmp.getRoot().toPath().resolve("out/comparison.csv"));
-        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith("data_zdb_id -> " + SCHEMA + ".dbl")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith("data_zdb_id -> " + SCHEMA + ".dbl,,,")));
     }
 
     @Test
@@ -364,6 +368,62 @@ public class SnapshotRunnerDbTest {
         } catch (UsageException e) {
             assertTrue(e.getMessage().contains("expected id or content"));
         }
+    }
+
+    private static final String KEYED_RULES = "version: 1\nresolvers:\n  obj:\n    lookup: " + SCHEMA + ".otype\n    pattern: '^ZDB-([A-Z]+)-'\n    key: t\n    table: home\n    column: col\n"
+            + "tables:\n  " + SCHEMA + ".dbl:\n    key: [linked, acc]\n    exclude: [dblink_zdb_id, dblink_info]\n"
+            + "  " + SCHEMA + ".ra:\n    key: [data_zdb_id, source]\n    references:\n      data_zdb_id: {via: obj}\n";
+
+    /** CSVDiff's db_link + record_attribution case, from the natural-keys design (acceptance test). */
+    @Test
+    public void naturalKeysReproduceTheCsvDiffDbLinkAndRecordAttributionCase() throws Exception {
+        objTables();
+        exec("INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-1','L1','NM_1',10,'load 1'),('ZDB-DBLINK-2','L2','NM_2',20,'load 1'),('ZDB-DBLINK-3','L3','NM_3',30,'load 1')",
+                "INSERT INTO " + SCHEMA + ".ra (data_zdb_id, source) VALUES ('ZDB-DBLINK-1','A'),('ZDB-DBLINK-1','B'),('ZDB-DBLINK-2','A'),('ZDB-DBLINK-3','A')");
+        Path before = contentSnapshot("kbefore", KEYED_RULES, true);
+        assertTrue(Files.isRegularFile(before.resolve("hashes/" + SCHEMA + ".dbl.key.md5")));
+        assertTrue(read(before.resolve("rules.tsv")).contains("# key." + SCHEMA + ".dbl=linked,acc\n"));
+        // the second load: every link gets a new id and info; L1 loses attribution B; L2 only re-numbered; L3's length changes
+        exec("DELETE FROM " + SCHEMA + ".ra", "DELETE FROM " + SCHEMA + ".dbl",
+                "INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-11','L1','NM_1',10,'load 2'),('ZDB-DBLINK-12','L2','NM_2',20,'load 2'),('ZDB-DBLINK-13','L3','NM_3',33,'load 2')",
+                "INSERT INTO " + SCHEMA + ".ra (data_zdb_id, source) VALUES ('ZDB-DBLINK-11','A'),('ZDB-DBLINK-12','A'),('ZDB-DBLINK-13','A')");
+        Path after = contentSnapshot("kafter", KEYED_RULES, true);
+        String v = verdict(before, after, "kout", true);
+        assertTrue(v, v.contains("VERDICT: content changed in 2 tables: " + SCHEMA + ".dbl (~1 updated), " + SCHEMA + ".ra (-1 lost)"));
+        Path out = tmp.getRoot().toPath().resolve("kout");
+        // the length change is one updated row that names the column and shows both values
+        assertEquals("linked\tacc\tcolumn\tbefore\tafter\nL3\tNM_3\tlen\t30\t33\n", read(out.resolve("rows/" + SCHEMA + ".dbl.updated.tsv")));
+        // the lost attribution is B of L1 (shown with what its data id resolved to); the re-numbered link and its attribution are unchanged
+        List<String> removed = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".ra.removed.tsv"));
+        assertEquals(2, removed.size());
+        assertTrue(removed.get(1), removed.get(1).contains("\tZDB-DBLINK-1\tB\t"));
+        assertFalse(Files.exists(out.resolve("rows/" + SCHEMA + ".ra.added.tsv")));
+        assertFalse("L3's attribution follows its link's key, so it is not reported", Files.exists(out.resolve("rows/" + SCHEMA + ".ra.updated.tsv")));
+        List<String> csv = Files.readAllLines(out.resolve("comparison.csv"));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",dbl,") && l.endsWith(",\"linked,acc\",1,0")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith(",\"data_zdb_id,source\",0,0")));
+    }
+
+    @Test
+    public void aKeyOnAnExcludedColumnIsRefusedAndTwoRowsWithTheSameKeyAreAmbiguous() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".k (id integer PRIMARY KEY, name text, v text)", "INSERT INTO " + SCHEMA + ".k VALUES (1,'n','a'),(2,'n','b')");
+        String bad = "version: 1\ntables:\n  " + SCHEMA + ".k:\n    key: [id]\n";
+        try {
+            contentSnapshot("badkey", bad, false);
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("key column id is excluded (name rule: integer id)"));
+        }
+        // key [name] is not unique: both rows share it, so a change in both is an ambiguous group, not two guesses
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".k:\n    key: [name]\n";
+        Path b = contentSnapshot("amb1", rules, false);
+        exec("UPDATE " + SCHEMA + ".k SET v = v || '2'");
+        Path a = contentSnapshot("amb2", rules, false);
+        String v = verdict(b, a, "aout", true);
+        assertTrue(v, v.contains(SCHEMA + ".k (1 ambiguous key)"));
+        List<String> amb = Files.readAllLines(tmp.getRoot().toPath().resolve("aout/rows/" + SCHEMA + ".k.ambiguous.tsv"));
+        assertEquals(5, amb.size());
+        assertTrue(amb.get(0).startsWith("side\treal_hash\t"));
     }
 
     @Test
@@ -511,10 +571,10 @@ public class SnapshotRunnerDbTest {
         String t = csv.stream().filter(l -> l.startsWith(SCHEMA + ",t,")).findFirst().get();
         // 4 rows -> 3; every raw hash changed (new ids), but only 2 real changes: the edit (1 added, 1 removed)
         // and the lost duplicate (1 removed, a duplicate copy)
-        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,,", t);
-        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,,"));
-        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,,"));
-        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,,"));
+        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,,,,,", t);
+        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,,,,,"));
+        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,,,,,"));
+        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,,,,,"));
 
         List<String> added = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".t.added.tsv"));
         assertEquals(2, added.size());   // header + the edited row

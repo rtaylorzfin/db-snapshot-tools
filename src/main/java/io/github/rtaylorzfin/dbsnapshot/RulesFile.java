@@ -70,10 +70,23 @@ final class RulesFile {
     static String difference(RulesFile before, RulesFile after, String fqn) {
         Map<String, String> b = before.roles.get(fqn);
         Map<String, String> a = after.roles.get(fqn);
-        if (b == null || a == null) {
+        String bk0 = before.header.getOrDefault("key." + fqn, "");
+        String ak0 = after.header.getOrDefault("key." + fqn, "");
+        if ((b == null || a == null) && bk0.equals(ak0)) {
             return null;   // the table is in only one snapshot
         }
+        if (b == null) {
+            b = new java.util.LinkedHashMap<>();
+        }
+        if (a == null) {
+            a = new java.util.LinkedHashMap<>();
+        }
         List<String> why = new ArrayList<>();
+        String bk = before.header.getOrDefault("key." + fqn, "");
+        String ak = after.header.getOrDefault("key." + fqn, "");
+        if (!bk.equals(ak)) {
+            why.add("key is [" + bk + "] in before, [" + ak + "] in after");
+        }
         for (Map.Entry<String, String> e : a.entrySet()) {
             String was = b.get(e.getKey());
             if (was == null) {

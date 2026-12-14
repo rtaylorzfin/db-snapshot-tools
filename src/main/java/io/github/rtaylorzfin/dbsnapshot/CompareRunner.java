@@ -36,7 +36,7 @@ public class CompareRunner {
     public static final String COMPARISON = "comparison.csv";
     static final String CHURN_HEADER = "schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
             + "real_rows_added,real_rows_removed,excluded_cols,status,"
-            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via";
+            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via,key,updated,ambiguous";
     static final String COUNTS_HEADER = "schema_name,table_name,before_count,after_count,delta,real_status,excluded_cols,status";
 
     /** One line of summary.csv. */
@@ -67,6 +67,10 @@ public class CompareRunner {
         String notCompared = "";
         /** Referenced tables whose own content changed, which may be why this table's rows changed ("column -> table"). */
         String changedVia = "";
+        /** The natural key both snapshots declared for this table ("a,b"), or "". */
+        String key = "";
+        Long updated, ambiguous;
+        KeyedCompare keyed;
 
         long total() {
             if (realAdded != null) {
@@ -227,6 +231,9 @@ public class CompareRunner {
                     r.notCompared = why;
                 }
             }
+            if (perTable && r.notCompared.isEmpty()) {
+                r.key = aRules.header.getOrDefault("key." + k, "");
+            }
             r.status = b == null ? "added" : a == null ? "removed" : !b.contentHash.equals(a.contentHash) ? "changed" : "unchanged";
             if (churn) {
                 fillChurn(r);
@@ -252,7 +259,7 @@ public class CompareRunner {
                 if (churn) {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.rowsAdded, r.rowsRemoved,
                             r.realAdded, r.realRemoved, r.excluded, r.status,
-                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared, r.changedVia);
+                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared, r.changedVia, r.key, blank(r.updated), blank(r.ambiguous));
                 } else {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.realStatus, r.excluded, r.status);
                 }
@@ -332,10 +339,13 @@ public class CompareRunner {
                     unknown.add(fqn);
                 } else if (r.newAdded == null) {
                     unknown.add(fqn);
-                } else if (r.lostRemoved + r.newAdded > 0) {
+                } else if (r.lostRemoved + r.newAdded + (r.updated == null ? 0 : r.updated) + (r.ambiguous == null ? 0 : r.ambiguous) > 0) {
                     changed.add(fqn + (r.changedVia.isEmpty() ? "" : " [may follow from changed rows it references: " + r.changedVia + "]") + " (" + (r.newAdded > 0 ? "+" + String.format(java.util.Locale.US, "%,d", r.newAdded) + " added" : "")
                             + (r.newAdded > 0 && r.lostRemoved > 0 ? ", " : "")
-                            + (r.lostRemoved > 0 ? "-" + String.format(java.util.Locale.US, "%,d", r.lostRemoved) + " lost" : "") + ")");
+                            + (r.lostRemoved > 0 ? "-" + String.format(java.util.Locale.US, "%,d", r.lostRemoved) + " lost" : "")
+                            + (r.updated != null && r.updated > 0 ? (r.newAdded + r.lostRemoved > 0 ? ", " : "") + "~" + String.format(java.util.Locale.US, "%,d", r.updated) + " updated" : "")
+                            + (r.ambiguous != null && r.ambiguous > 0 ? (r.newAdded + r.lostRemoved + (r.updated == null ? 0 : r.updated) > 0 ? ", " : "")
+                                    + String.format(java.util.Locale.US, "%,d", r.ambiguous) + " ambiguous key" + (r.ambiguous == 1 ? "" : "s") : "") + ")");
                 } else {
                     if (r.dupRemoved > 0) {
                         dupRemoved.add(fqn + judged(r));
@@ -444,6 +454,18 @@ public class CompareRunner {
             r.newAdded = 0L;
             return;
         }
+        if (!r.key.isEmpty() && r.realStatus.equals("changed") && bothExist(fqn, "key.md5")) {
+            KeyedCompare k = KeyedCompare.run(open(before.resolve(SnapshotRunner.HASHES).resolve(fqn + ".key.md5")),
+                    open(after.resolve(SnapshotRunner.HASHES).resolve(fqn + ".key.md5")));
+            r.keyed = k;
+            r.dupRemoved = k.dupRemoved;
+            r.lostRemoved = k.lost;
+            r.dupAdded = k.dupAdded;
+            r.newAdded = k.added;
+            r.updated = k.updated;
+            r.ambiguous = k.ambiguousGroups;
+            return;
+        }
         boolean noExcl = r.excluded == null || r.excluded.isEmpty();
         String ext = noExcl ? "md5" : "real.md5";
         if (r.realStatus.equals("changed") && bothExist(fqn, ext)) {
@@ -510,6 +532,27 @@ public class CompareRunner {
         if (!Files.isRegularFile(brows) && !Files.isRegularFile(arows)) {
             return;
         }
+        if (r.keyed != null) {
+            KeyedCompare k = r.keyed;
+            Perms.createDirectories(rowsOut);
+            if (!k.addedHashes.isEmpty()) {
+                KeyedCompare.selectRows(arows, k.addedHashes, rowsOut.resolve(fqn + ".added.tsv"), null, true);
+            }
+            if (!k.lostHashes.isEmpty()) {
+                KeyedCompare.selectRows(brows, k.lostHashes, rowsOut.resolve(fqn + ".removed.tsv"), null, true);
+            }
+            if (!k.updatedPairs.isEmpty()) {
+                k.writeUpdated(brows, arows, java.util.Arrays.asList(r.key.split(",")),
+                        new java.util.HashSet<>(java.util.Arrays.asList(r.excluded == null || r.excluded.isEmpty() ? new String[0] : r.excluded.split(";"))),
+                        rowsOut.resolve(fqn + ".updated.tsv"));
+            }
+            if (!k.ambiguousBefore.isEmpty()) {
+                Path amb = rowsOut.resolve(fqn + ".ambiguous.tsv");
+                KeyedCompare.selectRows(brows, k.ambiguousBefore, amb, "before", true);
+                KeyedCompare.selectRows(arows, k.ambiguousAfter, amb, "after", false);
+            }
+            return;
+        }
         selectInto(ah, bh, arows, rowsOut.resolve(fqn + ".added.tsv"));
         selectInto(bh, ah, brows, rowsOut.resolve(fqn + ".removed.tsv"));
     }
@@ -568,6 +611,12 @@ public class CompareRunner {
         }
         out.println();
         out.println("wrote comparison CSV: " + csv);
+        for (Row r : rows) {
+            if (r.updated != null && (r.updated > 0 || (r.ambiguous != null && r.ambiguous > 0))) {
+                out.println("keyed " + r.schema + "." + r.table + " [" + r.key + "]: ~" + r.updated + " updated, " + r.ambiguous
+                        + " ambiguous key(s); see rows/" + r.schema + "." + r.table + ".updated.tsv and .ambiguous.tsv");
+            }
+        }
         if (churn) {
             out.println("(with exact raw + real rows_added / rows_removed churn columns, and the split of the real churn:");
             out.println(" dup_rm / dup_add = extra copies of a row that exists on both sides removed / added;");
@@ -581,7 +630,7 @@ public class CompareRunner {
             long tables = 0;
             if (Files.isDirectory(rowsOut)) {
                 try (var s = Files.list(rowsOut)) {
-                    tables = s.map(p -> p.getFileName().toString().replaceAll("\\.(added|removed)\\.tsv$", "")).distinct().count();
+                    tables = s.map(p -> p.getFileName().toString().replaceAll("\\.(added|removed|updated|ambiguous)\\.tsv$", "")).distinct().count();
                 }
             }
             out.println("wrote changed rows for " + tables + " table(s) to: " + rowsOut);

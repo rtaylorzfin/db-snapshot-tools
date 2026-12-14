@@ -130,7 +130,13 @@ public final class ChurnColumns {
                     String schema = rs.getString(1);
                     String table = rs.getString(2);
                     String fqn = schema + "." + table;
-                    ChurnRules.TableColumns tc = out.computeIfAbsent(fqn, k -> new ChurnRules.TableColumns(schema, table));
+                    ChurnRules.TableColumns tc = out.computeIfAbsent(fqn, k -> {
+                        ChurnRules.TableColumns n = new ChurnRules.TableColumns(schema, table);
+                        if (rules.keyOf(k) != null) {
+                            n.key = new ArrayList<>(rules.keyOf(k));
+                        }
+                        return n;
+                    });
                     String col = rs.getString(3);
                     String type = rs.getString(4);
                     String generated = rs.getString(6);
