@@ -201,6 +201,171 @@ public class SnapshotRunnerDbTest {
         return dir;
     }
 
+    private Path contentSnapshot(String name, String yaml, boolean content, String... tables) throws Exception {
+        Path dir = tmp.getRoot().toPath().resolve(name);
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.hashes = true;
+        o.rows = true;
+        o.referencesContent = content;
+        if (tables.length > 0) {
+            o.tables = java.util.Arrays.stream(tables).map(x -> SCHEMA + "." + x).collect(java.util.stream.Collectors.toList());
+        }
+        if (yaml != null) {
+            Path reg = tmp.getRoot().toPath().resolve(name + ".yaml");
+            Files.write(reg, yaml.getBytes(StandardCharsets.UTF_8));
+            o.registry = reg.toString();
+        }
+        new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
+        return dir;
+    }
+
+    private String verdict(Path b, Path a, String out) throws Exception {
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve(out), false, new PrintStream(console)).run();
+        return console.toString();
+    }
+
+    /** Two independent loads of the same content assign the parent's ids in a different order. */
+    @Test
+    public void contentModeSeesThroughIdsAssignedInADifferentOrderAndCatchesARepointedChild() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".par (psg_id integer PRIMARY KEY, name text)",
+                "CREATE TABLE " + SCHEMA + ".chi (cid integer PRIMARY KEY, psg_id integer REFERENCES " + SCHEMA + ".par (psg_id), tag text)",
+                "INSERT INTO " + SCHEMA + ".par VALUES (1,'alpha'),(2,'beta')",
+                "INSERT INTO " + SCHEMA + ".chi VALUES (1,1,'x'),(2,2,'y')");
+        Path c1 = contentSnapshot("c1", null, true);
+        Path i1 = contentSnapshot("i1", null, false);
+        // the same content, ids swapped
+        exec("DELETE FROM " + SCHEMA + ".chi", "DELETE FROM " + SCHEMA + ".par",
+                "INSERT INTO " + SCHEMA + ".par VALUES (1,'beta'),(2,'alpha')",
+                "INSERT INTO " + SCHEMA + ".chi VALUES (1,2,'x'),(2,1,'y')");
+        Path c2 = contentSnapshot("c2", null, true);
+        Path i2 = contentSnapshot("i2", null, false);
+        assertTrue(verdict(c1, c2, "o1"), verdict(c1, c2, "o1b").contains("VERDICT: no content added or lost"));
+        assertTrue("content mode records its setting", Files.readAllLines(c1.resolve("rules.tsv")).contains("# references=content"));
+        assertTrue(read(c1.resolve("rules.tsv")).contains(SCHEMA + ".chi\tpsg_id\tresolved\t"));
+        // x now points at beta instead of alpha: the id alone says nothing (psg_id is excluded by name), the content does
+        exec("UPDATE " + SCHEMA + ".chi SET psg_id = 1 WHERE tag = 'x'");
+        Path c3 = contentSnapshot("c3", null, true);
+        Path i3 = contentSnapshot("i3", null, false);
+        String v = verdict(c2, c3, "o2");
+        assertTrue(v, v.contains("VERDICT: content changed in 1 table: " + SCHEMA + ".chi (+1 added, -1 lost)"));
+        assertTrue("id mode cannot see a re-pointed child", verdict(i2, i3, "o3").contains("VERDICT: no content added or lost"));
+        // the row file shows the value the reference contributed
+        assertTrue(read(c3.resolve("rows/" + SCHEMA + ".chi.rows.tsv")).startsWith("real_hash\tcid\tpsg_id\ttag\tpsg_id__ref_hash\n"));
+        // different modes are refused
+        try {
+            verdict(c1, i1, "o4");
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("--references=content") && e.getMessage().contains("--references=id"));
+        }
+        assertTrue(read(c1.resolve("references.tsv")).contains(SCHEMA + ".chi\tpsg_id\tcatalog\t"));
+        assertTrue(Files.readAllLines(c1.resolve("references.tsv")).get(1).endsWith("\t0\t0\t" + SCHEMA + ".par"));
+    }
+
+    private static final String OBJ_RULES = "version: 1\nresolvers:\n  obj:\n    lookup: " + SCHEMA + ".otype\n    pattern: '^ZDB-([A-Z]+)-'\n    key: t\n    table: home\n    column: col\n"
+            + "tables:\n  " + SCHEMA + ".dbl:\n    exclude: [dblink_zdb_id, dblink_info]\n"
+            + "  " + SCHEMA + ".ra:\n    references:\n      data_zdb_id: {via: obj}\n";
+
+    private void objTables() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".otype (t text, home text, col text)",
+                "INSERT INTO " + SCHEMA + ".otype VALUES ('DBLINK','dbl','dblink_zdb_id'),('GENE','gene','gene_zdb_id')",
+                "CREATE TABLE " + SCHEMA + ".dbl (dblink_zdb_id text PRIMARY KEY, linked text, acc text, len integer, dblink_info text)",
+                "CREATE TABLE " + SCHEMA + ".gene (gene_zdb_id text PRIMARY KEY, sym text)",
+                "CREATE TABLE " + SCHEMA + ".ra (ra_pk serial PRIMARY KEY, data_zdb_id text, source text)",
+                "INSERT INTO " + SCHEMA + ".gene VALUES ('ZDB-GENE-1','sox')");
+    }
+
+    @Test
+    public void aResolverResolvesOnlyTheTypesWhoseKeyChurnsAndCountsWhatItCannotResolve() throws Exception {
+        objTables();
+        exec("INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-1','L1','NM_1',10,'load 1')",
+                "INSERT INTO " + SCHEMA + ".ra (data_zdb_id, source) VALUES ('ZDB-DBLINK-1','A'),('ZDB-GENE-1','A'),('ZDB-DBLINK-999','A'),('odd','A'),(NULL,'A')");
+        Path s = contentSnapshot("res", OBJ_RULES, true);
+        String rules = read(s.resolve("rules.tsv"));
+        assertTrue(rules, rules.contains(SCHEMA + ".ra\tdata_zdb_id\tresolved\tdefault: hashed\tvia obj; resolves DBLINK (key churns: " + SCHEMA + ".dbl.dblink_zdb_id excluded); keeps 1 other type as ids (key stable)"));
+        String refs = read(s.resolve("references.tsv"));
+        // one dangling DBLINK id, and two values the pattern or the lookup cannot place ('odd'), NULL is neither
+        assertTrue(refs, refs.contains("\t1\t1\t" + SCHEMA + ".dbl\n"));
+        // GENE stays a plain id: its key is not churn
+        assertFalse(refs.contains(SCHEMA + ".gene.gene_zdb_id"));
+    }
+
+    /** The db_link + record_attribution case: a re-numbered link is unchanged, a lost attribution and a changed link are found. */
+    @Test
+    public void aLinkRenumberedWithTheSameContentIsUnchangedAndAChangedLinkExplainsItsAttributions() throws Exception {
+        objTables();
+        exec("INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-1','L1','NM_1',10,'load 1'),('ZDB-DBLINK-2','L2','NM_2',20,'load 1'),('ZDB-DBLINK-3','L3','NM_3',30,'load 1')",
+                "INSERT INTO " + SCHEMA + ".ra (data_zdb_id, source) VALUES ('ZDB-DBLINK-1','A'),('ZDB-DBLINK-1','B'),('ZDB-DBLINK-2','A'),('ZDB-DBLINK-3','A')");
+        Path before = contentSnapshot("before", OBJ_RULES, true);
+        // a second load: every link is re-created with a new id and info; L1 loses attribution B; L3's length changes
+        exec("DELETE FROM " + SCHEMA + ".ra", "DELETE FROM " + SCHEMA + ".dbl",
+                "INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-11','L1','NM_1',10,'load 2'),('ZDB-DBLINK-12','L2','NM_2',20,'load 2'),('ZDB-DBLINK-13','L3','NM_3',33,'load 2')",
+                "INSERT INTO " + SCHEMA + ".ra (data_zdb_id, source) VALUES ('ZDB-DBLINK-11','A'),('ZDB-DBLINK-12','A'),('ZDB-DBLINK-13','A')");
+        Path after = contentSnapshot("after", OBJ_RULES, true);
+        String v = verdict(before, after, "out");
+        // db_link: L1 and L2 unchanged, L3 changed (1 lost, 1 added)
+        assertTrue(v, v.contains(SCHEMA + ".dbl (+1 added, -1 lost)"));
+        // record_attribution: B of L1 lost, and L3's attribution moved with its link (explained, not a separate finding)
+        assertTrue(v, v.contains(SCHEMA + ".ra [may follow from changed rows it references: data_zdb_id -> " + SCHEMA + ".dbl] (+1 added, -2 lost)"));
+        List<String> csv = Files.readAllLines(tmp.getRoot().toPath().resolve("out/comparison.csv"));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith("data_zdb_id -> " + SCHEMA + ".dbl")));
+    }
+
+    @Test
+    public void aCycleOrTheDepthLimitLeavesTheReferenceAnIdAndSaysSo() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".a (id integer PRIMARY KEY, b_id integer, v text)",
+                "CREATE TABLE " + SCHEMA + ".b (id integer PRIMARY KEY, a_id integer, w text)",
+                "ALTER TABLE " + SCHEMA + ".a ADD FOREIGN KEY (b_id) REFERENCES " + SCHEMA + ".b (id)",
+                "ALTER TABLE " + SCHEMA + ".b ADD FOREIGN KEY (a_id) REFERENCES " + SCHEMA + ".a (id)",
+                "INSERT INTO " + SCHEMA + ".b VALUES (1,NULL,'w')", "INSERT INTO " + SCHEMA + ".a VALUES (1,1,'v')");
+        Path s = contentSnapshot("cyc", null, true, "a");
+        assertTrue(read(s.resolve("references.tsv")), read(s.resolve("references.tsv")).contains("# note: cycle: " + SCHEMA + ".b.a_id points back into"));
+    }
+
+    @Test
+    public void explicitReferencesCanBeTurnedOffForcedAndMustPointAtAUniqueKey() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".par (code text PRIMARY KEY, name text)", "CREATE TABLE " + SCHEMA + ".nokey (code text, name text)",
+                "CREATE TABLE " + SCHEMA + ".chi (cid integer PRIMARY KEY, code text REFERENCES " + SCHEMA + ".par (code), other text)",
+                "INSERT INTO " + SCHEMA + ".par VALUES ('c1','one')", "INSERT INTO " + SCHEMA + ".chi VALUES (1,'c1','o')");
+        // the parent's key is text, so it is stable and the foreign key is not resolved by default ...
+        assertFalse(read(contentSnapshot("auto", null, true, "chi").resolve("rules.tsv")).contains("\tresolved\t"));
+        // ... resolve: always forces it, and a declared entry duplicating the foreign key is one reference
+        String forced = "version: 1\ntables:\n  " + SCHEMA + ".chi:\n    references:\n      code: {to: " + SCHEMA + ".par.code, resolve: always}\n";
+        String rules = read(contentSnapshot("forced", forced, true, "chi").resolve("rules.tsv"));
+        assertEquals(1, rules.split("chi\tcode\tresolved", -1).length - 1);
+        assertTrue(rules, rules.contains("resolve: always"));
+        // never turns the foreign key off even when the key churns
+        String never = "version: 1\ntables:\n  " + SCHEMA + ".chi:\n    references:\n      code: {to: " + SCHEMA + ".par.code, resolve: never}\n";
+        assertFalse(read(contentSnapshot("never", never, true, "chi").resolve("rules.tsv")).contains("\tresolved\t"));
+        // a target without a unique key is refused, naming it
+        String bad = "version: 1\ntables:\n  " + SCHEMA + ".chi:\n    references:\n      other: " + SCHEMA + ".nokey.code\n";
+        try {
+            contentSnapshot("bad", bad, true, "chi");
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains(SCHEMA + ".nokey.code, which is not unique"));
+        }
+    }
+
+    @Test
+    public void contentModeExcludesAcrossDatabases() throws Exception {
+        try {
+            SnapshotRunner.Options.from(CliArgs.parse(SnapshotCli.spec(), new String[]{"--outdir", "x", "--references", "content", "--across-databases"}, java.util.Map.of()));
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("drop --across-databases"));
+        }
+        try {
+            SnapshotRunner.Options.from(CliArgs.parse(SnapshotCli.spec(), new String[]{"--outdir", "x", "--references", "maybe"}, java.util.Map.of()));
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("expected id or content"));
+        }
+    }
+
     @Test
     public void snapshotKeepsAByteIdenticalCopyOfTheRulesAndPrintsTheRulesLine() throws Exception {
         exec("CREATE TABLE " + SCHEMA + ".p (v text)", "INSERT INTO " + SCHEMA + ".p VALUES ('a')");
@@ -346,10 +511,10 @@ public class SnapshotRunnerDbTest {
         String t = csv.stream().filter(l -> l.startsWith(SCHEMA + ",t,")).findFirst().get();
         // 4 rows -> 3; every raw hash changed (new ids), but only 2 real changes: the edit (1 added, 1 removed)
         // and the lost duplicate (1 removed, a duplicate copy)
-        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,", t);
-        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,"));
-        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,"));
-        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,"));
+        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,,", t);
+        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,,"));
+        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,,"));
+        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,,"));
 
         List<String> added = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".t.added.tsv"));
         assertEquals(2, added.size());   // header + the edited row

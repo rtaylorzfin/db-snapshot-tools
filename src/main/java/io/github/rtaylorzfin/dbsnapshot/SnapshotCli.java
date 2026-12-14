@@ -28,6 +28,10 @@ public final class SnapshotCli {
             "                     'registries show zfin' prints one. A copy is kept as rules.yaml  [REGISTRY]",
             "  --no-catalog       do not read generated (identity / nextval) columns from the database",
             "                     catalog; only the name rules and the rules file decide (as before 0.3)",
+            "  --references M     id (default): a column that points at another table is hashed as its id;",
+            "                     content: as the content of the row it points at, when the target's key churns",
+            "                     (rules file 'references', and foreign keys). Right across databases; excludes",
+            "                     --across-databases.  --reference-depth N  how far to follow (default 3)",
             "  --across-databases leave out ids that differ between independent loads (registry 'same-db'",
             "                     lines); use when the other snapshot is from another database",
             "  --db NAME          database (default: from JDBC_URL, see --jdbc-url)         [DBNAME]",
@@ -41,7 +45,7 @@ public final class SnapshotCli {
         return new CliArgs.Spec()
                 .value("outdir", "OUTDIR").value("tables", "TABLES").value("schemas", "SCHEMAS")
                 .value("exclude", "EXCLUDE").bool("with-hashes", null).bool("with-rows", "ROWS")
-                .bool("force", null).bool("across-databases", null).bool("no-catalog", null).value("registry", "REGISTRY").value("db", "DBNAME")
+                .bool("force", null).bool("across-databases", null).bool("no-catalog", null).value("references", null).value("reference-depth", null).value("registry", "REGISTRY").value("db", "DBNAME")
                 .value("host", "PGHOST").value("user", "PGUSER").value("jdbc-url", null)
                 .bool("help", null);
     }

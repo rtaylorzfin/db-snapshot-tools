@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -35,7 +36,7 @@ public class CompareRunner {
     public static final String COMPARISON = "comparison.csv";
     static final String CHURN_HEADER = "schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
             + "real_rows_added,real_rows_removed,excluded_cols,status,"
-            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared";
+            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via";
     static final String COUNTS_HEADER = "schema_name,table_name,before_count,after_count,delta,real_status,excluded_cols,status";
 
     /** One line of summary.csv. */
@@ -64,6 +65,8 @@ public class CompareRunner {
         String judgedWithout = "";
         /** Why this table was not compared (its rules differ between the snapshots), or "". */
         String notCompared = "";
+        /** Referenced tables whose own content changed, which may be why this table's rows changed ("column -> table"). */
+        String changedVia = "";
 
         long total() {
             if (realAdded != null) {
@@ -157,6 +160,13 @@ public class CompareRunner {
         if (perTable) {
             String bc = bRules.header.getOrDefault("catalog", "on");
             String ac = aRules.header.getOrDefault("catalog", "on");
+            String br = bRules.header.getOrDefault("references", "id");
+            String ar = aRules.header.getOrDefault("references", "id");
+            if (!br.equals(ar)) {
+                throw new UsageException("the snapshots hash references differently (before: --references=" + br + ", after: --references=" + ar
+                        + "), which changes how every table with a reference is read, so they cannot be compared."
+                        + " Retake one of them with the same --references.");
+            }
             if (!bc.equals(ac)) {
                 throw new UsageException("the snapshots differ in whether the database catalog was read (before: catalog " + bc
                         + ", after: catalog " + ac + "), which changes how every table is read, so they cannot be compared."
@@ -227,6 +237,7 @@ public class CompareRunner {
             rows.add(r);
         }
 
+        explainChanges(rows);
         List<Row> sorted = new ArrayList<>(rows);
         if (churn) {
             sorted.sort(Comparator.comparingLong(Row::total).reversed());   // stable: ties stay in name order
@@ -241,7 +252,7 @@ public class CompareRunner {
                 if (churn) {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.rowsAdded, r.rowsRemoved,
                             r.realAdded, r.realRemoved, r.excluded, r.status,
-                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared);
+                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared, r.changedVia);
                 } else {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.realStatus, r.excluded, r.status);
                 }
@@ -252,6 +263,34 @@ public class CompareRunner {
         out.println();
         out.println(v.line);
         return v;
+    }
+
+    /** With --references=content: say which changed rows may follow from a change in the rows they reference. */
+    private void explainChanges(List<Row> rows) throws IOException {
+        Path f = after.resolve(SnapshotRunner.REFERENCES_FILE);
+        if (!Files.isRegularFile(f)) {
+            return;
+        }
+        Map<String, Row> byName = new HashMap<>();
+        for (Row r : rows) {
+            byName.put(r.schema + "." + r.table, r);
+        }
+        for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+            String[] p = line.split("\t", -1);
+            if (line.startsWith("#") || p.length < 7 || p[0].equals("table")) {
+                continue;
+            }
+            Row child = byName.get(p[0]);
+            if (child == null || child.newAdded == null || child.lostRemoved == null || child.newAdded + child.lostRemoved == 0) {
+                continue;
+            }
+            for (String parent : p[6].split(";")) {
+                Row pr = byName.get(parent);
+                if (pr != null && pr.newAdded != null && pr.lostRemoved != null && pr.newAdded + pr.lostRemoved > 0) {
+                    child.changedVia += (child.changedVia.isEmpty() ? "" : "; ") + p[1] + " -> " + parent;
+                }
+            }
+        }
     }
 
     private static Object blank(Long v) {
@@ -294,7 +333,7 @@ public class CompareRunner {
                 } else if (r.newAdded == null) {
                     unknown.add(fqn);
                 } else if (r.lostRemoved + r.newAdded > 0) {
-                    changed.add(fqn + " (" + (r.newAdded > 0 ? "+" + String.format(java.util.Locale.US, "%,d", r.newAdded) + " added" : "")
+                    changed.add(fqn + (r.changedVia.isEmpty() ? "" : " [may follow from changed rows it references: " + r.changedVia + "]") + " (" + (r.newAdded > 0 ? "+" + String.format(java.util.Locale.US, "%,d", r.newAdded) + " added" : "")
                             + (r.newAdded > 0 && r.lostRemoved > 0 ? ", " : "")
                             + (r.lostRemoved > 0 ? "-" + String.format(java.util.Locale.US, "%,d", r.lostRemoved) + " lost" : "") + ")");
                 } else {

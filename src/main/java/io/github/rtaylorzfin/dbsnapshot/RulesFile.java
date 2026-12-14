@@ -36,7 +36,7 @@ final class RulesFile {
         for (ChurnRules.TableColumns t : tables) {
             for (ChurnRules.ColumnInfo c : t.columns) {
                 sb.append(t.fqn()).append('\t').append(c.name).append('\t').append(c.role()).append('\t')
-                        .append(c.source).append('\t').append(c.references == null ? "" : c.references).append('\n');
+                        .append(c.source).append('\t').append(c.resolution != null ? c.resolution : c.references == null ? "" : c.references).append('\n');
             }
         }
         Files.write(dir.resolve(NAME), sb.toString().getBytes(StandardCharsets.UTF_8));
@@ -61,7 +61,7 @@ final class RulesFile {
             if (p.length < 3 || p[0].equals("table")) {
                 continue;
             }
-            r.roles.computeIfAbsent(p[0], k -> new java.util.LinkedHashMap<>()).put(p[1], p[2]);
+            r.roles.computeIfAbsent(p[0], k -> new java.util.LinkedHashMap<>()).put(p[1], p[2].equals("resolved") && p.length > 4 ? "resolved " + p[4] : p[2]);
         }
         return r;
     }

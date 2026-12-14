@@ -16,3 +16,19 @@ Phase 1: rules derived from the catalog.
   `comparison.csv`, a clause in the VERDICT, and exit 1 under `--expect-no-content-change`). Still refused as a
   whole: different churn modes and different `catalog` settings. Snapshots from 0.1/0.2 keep the old check.
 - Hashes and verdicts are unchanged for the same rules file: identity-checked against the v0.2.0 jar.
+
+Phase 2: reference-by-content.
+
+- **`--references=content`** (default `id`, unchanged results): a column that points at another table's key
+  is hashed as the referenced row's content when that table's key churns. Same content with ids assigned in
+  a different order is no change; a re-pointed child is. Mutually exclusive with `--across-databases`;
+  `--reference-depth N` (default 3); cycles, dangling and unmatched ids are handled and counted.
+- **Rules file:** `references:` per table (`schema.table.column`, or `{to:, via:, resolve: auto|always|never}`)
+  and a top-level `resolvers:` for ids of any object type. Single-column foreign keys from the catalog are
+  references too; a declared entry wins. ZFIN's file adds the `zfin-object` resolver (`record_attribution`,
+  `zdb_active_data`) and the `gffs_psg_id` / `gffs_pg_id` references (harmless duplicates once #2146's
+  foreign keys exist).
+- **Explaining:** `references.tsv`, `<column>__ref_hash` in row files, `changed_via` in `comparison.csv` and
+  `[may follow from changed rows it references: ...]` in the verdict. `rules --references content`.
+- Snapshots taken in different `--references` modes are refused. The bundled `zfin.yaml` changed (new SHA);
+  hashes in id mode are identical to v0.2.0 (identity-checked).

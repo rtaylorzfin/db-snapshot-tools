@@ -83,6 +83,7 @@ rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--
 | `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
 | `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
 | `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
+| `--references id\|content` | `id` (default) hashes a column that points at another table as its id; `content` as the content of the row it points at, when that table's key churns (below). Excludes `--across-databases`. `--reference-depth N` (default 3) |
 | `--no-catalog` | do not read generated (identity / nextval) columns from the catalog; only the name rules and the rules file decide (the 0.2.0 behaviour) |
 | `--registry SPEC` | churn column rules: a file, or a bundled name such as [`zfin`](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) (see `registries`, below; default: none) `[REGISTRY]` |
 | `--across-databases` | see "Comparing two different databases" |
@@ -182,6 +183,29 @@ SHA-256 in `registry.txt`; `compare` prints the line for both sides, and refuses
 `rules.yaml` files so they can be diffed. The SHA is that of the YAML file, so snapshots taken with 0.1.x
 (a TSV file's SHA) are refused against 0.2.0 ones: retake the older side.
 
+## Hashing a reference by the row it points at (`--references=content`)
+
+Some ids are assigned afresh by each load (`ptfs_psg_id`, a ZDB-DBLINK- id). With `--references=content`
+a column that points at another table's key is hashed as the **content** of that row (the parent's real
+hash), not as the id, so the same content with different ids is no change, and a row re-pointed to a
+different parent is. It is right within one database and across databases, and it makes `same-db` and
+`--across-databases` unnecessary for the columns it resolves (the two flags are mutually exclusive).
+
+- **What is a reference:** an entry under `references:` in the rules file, or a single-column foreign key
+  from the catalog (the rules file wins). `{via: name}` uses a `resolvers:` entry for ids of any object
+  type: it reads a lookup table (type -> table, key column) at snapshot time. ZFIN's `zfin-object`
+  resolver covers `record_attribution` and `zdb_active_data`.
+- **When it is resolved:** only when the target table's own rules exclude its key (the id is re-created by
+  each load). A stable key stays a plain id. `resolve: always|never` overrides it per reference.
+- **Safeguards:** the target must be unique; recursion stops at a depth limit and at cycles (the column
+  stays an id, and `references.tsv` and the console say so); NULL stays NULL; an id with no parent row hashes
+  as `dangling` and is counted, as are ids the resolver cannot place.
+- **Explaining:** `references.tsv` lists each resolved column; the row files carry `<column>__ref_hash`;
+  `comparison.csv` has `changed_via`, and the verdict says when a table changed because a table it
+  references changed. `rules --references content` shows what would be resolved and why.
+- Snapshots taken with different `--references` settings are refused. Cost on ZFIN: see
+  [docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md).
+
 ## Comparing two different databases (`--across-databases`)
 
 Some ids are stable across reruns of one database but are assigned afresh by each independent load.
@@ -223,18 +247,6 @@ Pushing a tag `vX.Y.Z` builds the jar with that version and attaches it to a Git
 (`.github/workflows/ci.yml`). `java -jar db-snapshot-tools.jar --version` prints it.
 
 ## Possible future work
-
-**Hash the referenced row's content instead of the id.** For an integer id that points into another
-regenerated table (today `ptfs_psg_id`), join to the parent row and hash its meaningful content (or
-the parent's real hash) in place of the id: "psg_id 764154069" becomes "the phenotype statement with
-this content". One mode would then be right both within a database and across databases, would catch
-a row re-pointed to a different statement even across stacks, and would make `same-db` and
-`--across-databases` unnecessary. Cost: a lookup per referencing column, the parent's own rules, and
-a decision for ids that point at nothing. Open question: the tool should stay easy to run and
-understand; hashing by reference removes a flag but makes "why does this row differ?" harder to
-explain, because the hash depends on another table. A design is in
-[docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md); the code has one seam for
-it (`ColumnSql`).
 
 **Natural keys.** Declare a `key:` per table (the columns that say *which* row it is), so that a row
 whose other columns changed is one **update** that names the column (`dblink_length: 1200 -> 1350`),

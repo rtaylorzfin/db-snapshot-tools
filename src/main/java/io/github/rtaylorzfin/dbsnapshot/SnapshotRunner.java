@@ -49,6 +49,8 @@ public class SnapshotRunner {
     public static final String REGISTRY_FILE = "registry.txt";
     /** A copy of the rules file the snapshot used, byte for byte (a one-line comment when there was none). */
     public static final String RULES_FILE = "rules.yaml";
+    /** With --references=content: each resolved column, what it resolves to, and the dangling and unmatched counts. */
+    public static final String REFERENCES_FILE = "references.tsv";
     static final String NO_RULES_TEXT = "# automatic rules only: this snapshot was taken without --registry\n";
     public static final String MODE_SAME_DB = "same-db";
     public static final String MODE_ACROSS_DATABASES = "across-databases";
@@ -73,6 +75,9 @@ public class SnapshotRunner {
         public boolean acrossDatabases;
         /** Read generated (identity / nextval) columns from the catalog; --no-catalog turns it off. */
         public boolean catalog = true;
+        /** "id" (default) hashes a reference as its id; "content" as the referenced row's content. */
+        public boolean referencesContent;
+        public int referenceDepth = References.DEFAULT_DEPTH;
 
         /** Build from parsed flags (and their env fallbacks). Throws UsageException. */
         public static Options from(CliArgs a) {
@@ -102,6 +107,21 @@ public class SnapshotRunner {
             o.force = a.has("force");
             o.acrossDatabases = a.has("across-databases");
             o.catalog = !a.has("no-catalog");
+            String refs = a.get("references") == null ? "id" : a.get("references");
+            if (!refs.equals("id") && !refs.equals("content")) {
+                throw new UsageException("--references: expected id or content, not '" + refs + "'");
+            }
+            o.referencesContent = refs.equals("content");
+            if (o.referencesContent && o.acrossDatabases) {
+                throw new UsageException("--references=content is right across databases already (ids no longer count); drop --across-databases");
+            }
+            if (a.get("reference-depth") != null) {
+                try {
+                    o.referenceDepth = Integer.parseInt(a.get("reference-depth"));
+                } catch (NumberFormatException e) {
+                    throw new UsageException("--reference-depth: not a number: " + a.get("reference-depth"));
+                }
+            }
             o.registry = a.get("registry");
             return o;
         }
@@ -177,6 +197,12 @@ public class SnapshotRunner {
         return m;
     }
 
+    /** {@code schema.table} with both parts quoted. */
+    static String quoteTable(String fqn) {
+        int dot = fqn.indexOf('.');
+        return ident(fqn.substring(0, dot)) + "." + ident(fqn.substring(dot + 1));
+    }
+
     static String ident(String s) {
         return '"' + s.replace("\"", "\"\"") + '"';
     }
@@ -243,11 +269,42 @@ public class SnapshotRunner {
         ChurnRules rules = ChurnColumns.loadRegistry(opt.registry).acrossDatabases(opt.acrossDatabases).catalog(opt.catalog);
         Map<String, ChurnRules.TableColumns> cols = ChurnColumns.resolve(conn, opt.schemas, opt.tables, rules);
 
+        Map<String, PlanInfo> plans = new java.util.HashMap<>();
+        References refs = null;
+        if (opt.referencesContent) {
+            refs = new References(conn, rules, opt.referenceDepth);
+            for (ChurnRules.TableColumns tc : cols.values()) {
+                if (opt.exclude != null && opt.exclude.matcher(tc.fqn()).find()) {
+                    continue;
+                }
+                References.Ctx ctx = new References.Ctx();
+                java.util.ArrayDeque<String> chain = new java.util.ArrayDeque<>();
+                chain.push(tc.fqn());
+                References.Plan plan = refs.plan(tc, "snap_row", 0, chain, ctx);
+                if (!plan.resolved()) {
+                    continue;
+                }
+                for (References.Ref r : plan.refs) {
+                    for (ChurnRules.ColumnInfo ci : tc.columns) {
+                        if (ci.name.equals(r.column)) {
+                            ci.resolution = r.describe();
+                        }
+                    }
+                }
+                tc.excluded.clear();
+                tc.meaningful.clear();
+                for (ChurnRules.ColumnInfo ci : tc.columns) {
+                    (plan.contributing.contains(ci.name) ? tc.meaningful : tc.excluded).add(ci.name);
+                }
+                plans.put(tc.fqn(), new PlanInfo(plan, ctx));
+            }
+        }
         out.println("Rules: " + ChurnColumns.rulesLine(rules.registryName(), rules.registrySha256(), rules.registryOrigin()));
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
         Files.write(opt.outdir.resolve(RULES_FILE),
                 rules.registryBytes() != null ? rules.registryBytes() : NO_RULES_TEXT.getBytes(StandardCharsets.UTF_8));
-        RulesFile.write(opt.outdir, rules, cols.values(), java.util.Map.of("mode", opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB));
+        RulesFile.write(opt.outdir, rules, cols.values(), java.util.Map.of("mode", opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB,
+                "references", opt.referencesContent ? "content" : "id"));
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder leftOut = new StringBuilder();
@@ -258,8 +315,9 @@ public class SnapshotRunner {
             }
         }
         Files.write(opt.outdir.resolve(REGISTRY_FILE),
-                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\norigin=" + rules.registryOrigin() + "\ncatalog=" + (rules.catalog() ? "on" : "off")
+                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\norigin=" + rules.registryOrigin() + "\ncatalog=" + (rules.catalog() ? "on" : "off") + "\nreferences=" + (opt.referencesContent ? "content" : "id")
                         + "\nsame_db_left_out=" + leftOut + "\n").getBytes(StandardCharsets.UTF_8));
+        List<String[]> refRows = new ArrayList<>();
         Path tmp = opt.outdir.resolve(SUMMARY + ".tmp");
         try (CSVPrinter printer = new CSVPrinter(Files.newBufferedWriter(tmp, StandardCharsets.UTF_8), CSV_FORMAT)) {
             printer.printRecord((Object[]) SUMMARY_HEADER.split(","));
@@ -271,13 +329,56 @@ public class SnapshotRunner {
                 ChurnRules.TableColumns tc = cols.get(t.fqn());
                 List<String> excluded = tc == null ? List.of() : tc.excluded;
                 List<String> meaningful = tc == null ? List.of() : tc.meaningful;
-                String[] r = snapshot(t, excluded, meaningful);
+                PlanInfo pi = plans.get(t.fqn());
+                String[] r = snapshot(t, excluded, meaningful, pi);
                 out.println("snap   " + t.fqn() + "  (rows=" + r[0] + ")");
+                if (pi != null) {
+                    for (References.Ref ref : pi.plan.refs) {
+                        long dangling = count(pi.ctx.with() + pi.plan.danglingSql.get(ref.column));
+                        long unmatched = ref.resolver == null ? 0 : count(pi.ctx.with() + pi.plan.unmatchedSql.get(ref.column));
+                        refRows.add(new String[]{t.fqn(), ref.column, ref.source, ref.describe(), String.valueOf(dangling), String.valueOf(unmatched),
+                                ref.resolves.values().stream().map(x -> x.table).distinct().collect(java.util.stream.Collectors.joining(";"))});
+                        if (dangling > 0 || unmatched > 0) {
+                            out.println("       " + ref.column + ": " + dangling + " dangling, " + unmatched + " unmatched");
+                        }
+                    }
+                }
                 printer.printRecord(t.schema, t.table, r[0], r[1], String.join(";", excluded), r[2]);
+            }
+        }
+        if (opt.referencesContent) {
+            StringBuilder sb = new StringBuilder("table\tcolumn\tsource\tresolved\tdangling\tunmatched\ttargets\n");
+            for (String[] r : refRows) {
+                sb.append(String.join("\t", r)).append('\n');
+            }
+            for (String n : refs.notes) {
+                sb.append("# note: ").append(n).append('\n');
+            }
+            Files.write(opt.outdir.resolve(REFERENCES_FILE), sb.toString().getBytes(StandardCharsets.UTF_8));
+            for (String n : refs.notes) {
+                out.println("note: " + n);
             }
         }
         Files.move(tmp, summary, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         out.println("done. " + tables.size() + " tables in " + summary);
+    }
+
+    private long count(String sql) throws SQLException {
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            rs.next();
+            return rs.getLong(1);
+        }
+    }
+
+    /** What --references=content adds to one table's queries. */
+    private static final class PlanInfo {
+        final References.Plan plan;
+        final References.Ctx ctx;
+
+        PlanInfo(References.Plan plan, References.Ctx ctx) {
+            this.plan = plan;
+            this.ctx = ctx;
+        }
     }
 
     /** --force: remove the previous snapshot's files so none are left over to mislead a comparison. */
@@ -323,14 +424,21 @@ public class SnapshotRunner {
     }
 
     /** @return {row_count, content_hash, real_hash} */
-    private String[] snapshot(TableRef t, List<String> excluded, List<String> meaningful) throws IOException, SQLException {
+    private String[] snapshot(TableRef t, List<String> excluded, List<String> meaningful, PlanInfo pi) throws IOException, SQLException {
         String realExpr = excluded.isEmpty() ? null : "md5(" + rowExpr(t.fqn(), meaningful, columnSql) + "::text)";
+        String with = "";
+        String joins = "";
+        if (pi != null) {   // --references=content: a resolved reference enters the hash as the referenced row's hash
+            realExpr = "md5(" + rowExpr(t.fqn(), meaningful, (st, c) -> pi.plan.expr.get(c)) + "::text)";
+            with = pi.ctx.with();
+            joins = " " + String.join(" ", pi.plan.joins);
+        }
         String q = t.quoted();
         if (!opt.hashes) {
             // count + content hash in one pass, hashing and ordering inside Postgres.
-            String sql = "SELECT count(*), coalesce(md5(string_agg(h, '' ORDER BY h COLLATE \"C\")), ''),\n"
+            String sql = with + "SELECT count(*), coalesce(md5(string_agg(h, '' ORDER BY h COLLATE \"C\")), ''),\n"
                     + "       coalesce(md5(string_agg(r, '' ORDER BY r COLLATE \"C\")), '')\n"
-                    + "FROM (SELECT md5(snap_row::text) AS h, " + (realExpr == null ? "NULL::text" : realExpr) + " AS r FROM " + q + " snap_row) s";
+                    + "FROM (SELECT md5(snap_row::text) AS h, " + (realExpr == null ? "NULL::text" : realExpr) + " AS r FROM " + q + " snap_row" + joins + ") s";
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
                 rs.next();
                 String hash = rs.getString(2);
@@ -354,7 +462,9 @@ public class SnapshotRunner {
             DigestCountingStream rd;
             try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(hashes.resolve(t.fqn() + ".real.md5")), 1 << 16)) {
                 rd = new DigestCountingStream(os);
-                cm.copyOut("COPY (SELECT " + realExpr + " FROM " + q + " ORDER BY " + realExpr + " COLLATE \"C\") TO STDOUT", rd);
+                cm.copyOut(pi == null
+                        ? "COPY (SELECT " + realExpr + " FROM " + q + " ORDER BY " + realExpr + " COLLATE \"C\") TO STDOUT"
+                        : "COPY (" + with + "SELECT rh FROM (SELECT " + realExpr + " AS rh FROM " + q + " snap_row" + joins + ") s ORDER BY rh COLLATE \"C\") TO STDOUT", rd);
                 rd.flush();
             }
             realHash = count == 0 ? "" : rd.hexDigest();
@@ -369,8 +479,21 @@ public class SnapshotRunner {
                 header = rs.getString(1);
             }
             try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(opt.outdir.resolve(ROWS).resolve(t.fqn() + ".rows.tsv")), 1 << 16)) {
-                os.write(((header == null ? "" : header) + "\n").getBytes(StandardCharsets.UTF_8));
-                cm.copyOut("COPY (SELECT " + key + ", snap_row.* FROM " + q + " snap_row ORDER BY " + key + " COLLATE \"C\") TO STDOUT", os);
+                if (pi == null) {
+                    os.write(((header == null ? "" : header) + "\n").getBytes(StandardCharsets.UTF_8));
+                    cm.copyOut("COPY (SELECT " + key + ", snap_row.* FROM " + q + " snap_row ORDER BY " + key + " COLLATE \"C\") TO STDOUT", os);
+                } else {
+                    // the value each resolved column contributed is written too, so a reviewer can see why two rows differ
+                    StringBuilder extraCols = new StringBuilder();
+                    StringBuilder extraHeader = new StringBuilder();
+                    for (References.Ref r : pi.plan.refs) {
+                        extraCols.append(", ").append(pi.plan.expr.get(r.column)).append(" AS ").append(ident(r.column + "__ref_hash"));
+                        extraHeader.append('\t').append(r.column).append("__ref_hash");
+                    }
+                    os.write(((header == null ? "" : header) + extraHeader + "\n").getBytes(StandardCharsets.UTF_8));
+                    cm.copyOut("COPY (" + with + "SELECT * FROM (SELECT " + realExpr + " AS rk, snap_row.*" + extraCols + " FROM " + q + " snap_row" + joins
+                            + ") s ORDER BY rk COLLATE \"C\") TO STDOUT", os);
+                }
             }
         }
         return new String[]{String.valueOf(count), hash, realHash};
