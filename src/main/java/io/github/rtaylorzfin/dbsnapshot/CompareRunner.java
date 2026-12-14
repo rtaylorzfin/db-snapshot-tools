@@ -298,7 +298,7 @@ public class CompareRunner {
         }
 
         private static String judged(Row r) {
-            return r.judgedWithout.isEmpty() ? "" : ", judged without " + r.judgedWithout.replace(";", ", ");
+            return r.judgedWithout.isEmpty() ? "" : " [judged without " + r.judgedWithout.replace(";", ", ") + "]";
         }
 
         private static String list(List<String> names) {

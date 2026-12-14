@@ -325,7 +325,7 @@ public class CompareRunnerTest {
         }
         List<String> csv = compare(b, a, tmp.getRoot().toPath().resolve("out"), false);
         assertTrue(csv.get(1), csv.get(1).endsWith(",198,0,0,0,ptfs_psg_id"));
-        assertEquals("VERDICT: no content added or lost at the level compared; 198 duplicate copies removed (public.t, judged without ptfs_psg_id)",
+        assertEquals("VERDICT: no content added or lost at the level compared; 198 duplicate copies removed (public.t [judged without ptfs_psg_id])",
                 verdictOf(b, a));
         ByteArrayOutputStream console = new ByteArrayOutputStream();
         new CompareRunner(b, a, tmp.getRoot().toPath().resolve("out3"), false, new PrintStream(console)).run();
