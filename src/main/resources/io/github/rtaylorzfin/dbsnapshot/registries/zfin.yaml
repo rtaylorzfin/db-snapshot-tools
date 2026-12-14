@@ -13,16 +13,32 @@
 #   include:  a meaningful integer *_id (or sole integer PK) the rules would drop
 #   same-db:  include, but exclude with --across-databases: a column that is stable across
 #             reruns of ONE database but is assigned afresh by each independent load
-#             TODO: maybe hash the referenced row instead of the id, which would make this
-#             kind and the flag unnecessary; see docs/design-hash-referenced-row.md
+#             (--references=content makes this kind and the flag unnecessary for the columns
+#             it resolves; see docs/design-hash-referenced-row.md)
+#   key:      the columns that identify a row, so a changed row is one "updated" row that names
+#             the column and not one lost plus one added (see docs/design-natural-keys.md)
+#   references: a column that points at another table's key. With --references=content it is
+#             hashed as the content of the row it points at, when that table's key churns.
+#             Foreign keys in the database are found too; an entry here wins over them, and
+#             is harmless where the database already declares the same key.
 #
-# A column may be named under one rule type only. Unknown keys are errors, not ignored.
+# A column may be named under one of exclude / include / same-db only. Unknown keys are errors, not ignored.
 #
 # Changing a table's entry changes its excluded set, so reports comparing a
 # snapshot taken before the change with one taken after show real churn as n/a
 # for that table until both sides use the same set.
 
 version: 1
+
+# Ids of any object type (ZDB-GENE-..., ZDB-DBLINK-...): the type is in the id itself, and
+# zdb_object_type says which table and column hold the ids of that type.
+resolvers:
+  zfin-object:
+    lookup: public.zdb_object_type
+    pattern: '^ZDB-([A-Z]+)-'
+    key: zobjtype_name
+    table: zobjtype_home_table
+    column: zobjtype_home_zdb_id_column
 
 tables:
 
@@ -31,8 +47,31 @@ tables:
   # timestamp ("uncurated: NCBI gene load 2026-12-11 ...", about 502k rows). Decision: leave
   # both out everywhere. What each link says (the accession, the database, the gene) still
   # counts; which load made it is covered by record_attribution.
+  # key: the columns that say WHICH row this is. With it, a link whose length changed is one updated
+  # row naming the column, not one row lost and one added; a link that was only re-numbered is
+  # unchanged. A reference to this table (record_attribution below) stands for the key.
   public.db_link:
+    key: [dblink_linked_recid, dblink_acc_num, dblink_fdbcont_zdb_id]
     exclude: [dblink_zdb_id, dblink_info]
+
+  # What a row is attributed to or active for can be a db_link, whose ZDB-DBLINK- id is
+  # re-created by every load. --references=content resolves exactly those (a type whose
+  # table's key is excluded); other types stay plain ids.
+  public.record_attribution:
+    key: [recattrib_data_zdb_id, recattrib_source_zdb_id, recattrib_source_type]
+    references:
+      recattrib_data_zdb_id: {via: zfin-object}
+  public.zdb_active_data:
+    references:
+      zactvd_zdb_id: {via: zfin-object}
+
+  # gffs_psg_id / gffs_pg_id are churn in id mode (see below). In content mode they are the
+  # phenotype statement and source the row stands for. (#2146 adds foreign keys for them;
+  # once those exist the catalog finds the same targets and these entries are harmless duplicates.)
+  public.genotype_figure_fast_search:
+    references:
+      gffs_psg_id: public.phenotype_observation_generated.psg_id
+      gffs_pg_id: public.phenotype_source_generated.pg_id
 
   # Integer FKs into parents whose ids are stable -- a change here is a real re-pointing.
   # foreign_db is a static lookup table.
@@ -46,8 +85,12 @@ tables:
   # phenotype_observation_generated is the backstop).
   # genotype_figure_fast_search has no entry: gffs_psg_id and gffs_pg_id are churn in every mode
   # (the auto rules for integer *_id columns); genotype, figure, fish, ... identify its rows.
+  # ptfs_psg_id points at phenotype_observation_generated (a foreign key in the database too; declared here
+  # so --references content does not need --catalog to follow it).
   public.pheno_term_fast_search:
     same-db: [ptfs_psg_id]
+    references:
+      ptfs_psg_id: public.phenotype_observation_generated.psg_id
 
   # expression_result2 is curated, not regenerated, so xpatres_pk_id is stable.
   public.expression_term_fast_search:

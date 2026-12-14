@@ -75,14 +75,14 @@ public class ChurnRulesTest {
 
     @Test
     public void strictParsingNamesTheFileAndLine() throws Exception {
-        assertEquals("bad.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude, include or same-db)",
+        assertEquals("bad.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude, include, same-db, references or key)",
                 error("version: 1\ntables:\n  public.t:\n    include: [a]\n    exlcude: [b]\n"));
         assertEquals("bad.yaml:4: public.t exclude: expected a list of column names, e.g. [col1, col2]",
                 error("version: 1\ntables:\n  public.t:\n    exclude: col\n"));
         assertEquals("bad.yaml:1: unsupported version '2' (this tool reads version: 1)", error("version: 2\ntables:\n"));
         assertTrue(error("tables:\n  public.t:\n    exclude: [a]\n").contains("missing 'version: 1'"));
-        assertEquals("bad.yaml:3: unknown top-level key 'resolvers' (expected version, tables)",
-                error("version: 1\ntables:\nresolvers: {}\n"));
+        assertEquals("bad.yaml:3: unknown top-level key 'rulez' (expected version, tables, resolvers)",
+                error("version: 1\ntables:\nrulez: {}\n"));
         assertEquals("bad.yaml:3: 'marker' is not a schema.table name", error("version: 1\ntables:\n  marker:\n    exclude: [a]\n"));
         assertEquals("bad.yaml:3: public.t: expected a mapping (key: value)", error("version: 1\ntables:\n  public.t: [a]\n"));
         assertTrue(error("").contains("empty file"));
@@ -228,5 +228,102 @@ public class ChurnRulesTest {
         assertEquals("ROW(\"a\",\"b\")", SnapshotRunner.rowExpr("public.t", java.util.List.of("a", "b"), ColumnSql.PLAIN));
         assertEquals("ROW(lookup(public.t.a),lookup(public.t.b))", SnapshotRunner.rowExpr("public.t", java.util.List.of("a", "b"),
                 (table, col) -> "lookup(" + table + "." + col + ")"));
+    }
+
+    @Test
+    public void everyDecisionNamesTheRuleThatMadeIt() throws Exception {
+        ChurnRules r = rules("  public.t:\n    exclude: [load]\n    include: [kept_id]\n    same-db: [grp]\n");
+        assertEquals("name rule: date/time", r.decide("public.t", "d", "date", false, null).source);
+        assertEquals("name rule: integer id", r.decide("public.t", "x_id", "integer", false, null).source);
+        assertEquals("name rule: sole integer primary key", r.decide("public.t", "n", "integer", true, null).source);
+        assertEquals("default: hashed", r.decide("public.t", "name", "text", false, null).source);
+        assertEquals("rules file: exclude", r.decide("public.t", "load", "text", false, null).source);
+        assertEquals("rules file: include", r.decide("public.t", "kept_id", "integer", false, null).source);
+        assertTrue(r.decide("public.t", "grp", "text", false, null).source.startsWith("rules file: same-db (included within one database"));
+        assertTrue(r.acrossDatabases(true).decide("public.t", "grp", "text", false, null).churn);
+    }
+
+    @Test
+    public void theCatalogExcludesGeneratedColumnsTheNamesMiss() throws Exception {
+        ChurnRules r = rules("");
+        assertFalse("the catalog layer is opt-in", r.catalog());
+        assertFalse(r.decide("public.t", "serial_no", "integer", false, "identity column").churn);
+        r.catalog(true);
+        ChurnRules.Decision d = r.decide("public.t", "serial_no", "integer", false, "identity column");
+        assertTrue(d.churn);
+        assertEquals("catalog: identity column", d.source);
+        // a name rule that already caught it keeps its own source, so ZFIN's 241 nextval columns read as before
+        assertEquals("name rule: integer id", r.decide("public.t", "psg_id", "integer", false, "default nextval()").source);
+        // off: as in 0.2
+        assertFalse(r.catalog(false).decide("public.t", "serial_no", "integer", false, "identity column").churn);
+        // the rules file still has the last word
+        ChurnRules keep = rules("  public.t:\n    include: [serial_no]\n");
+        assertFalse(keep.decide("public.t", "serial_no", "integer", false, "identity column").churn);
+    }
+
+    private static final String RESOLVER = "resolvers:\n  obj:\n    lookup: public.otype\n    pattern: '^ZDB-([A-Z]+)-'\n    key: t\n    table: home\n    column: col\n";
+
+    @Test
+    public void referencesAndResolversAreParsed() throws Exception {
+        ChurnRules r = ChurnRules.parse(new StringReader("version: 1\n" + RESOLVER + "tables:\n  public.t:\n    references:\n"
+                + "      a_id: public.p.id\n      b_zdb_id: {via: obj}\n      c_id: {to: public.q.id, resolve: always}\n      d_id: {via: obj, resolve: never}\n"), "r.yaml");
+        assertEquals("public.p.id", r.declaredReference("public.t", "a_id").target);
+        assertEquals("auto", r.declaredReference("public.t", "a_id").resolve);
+        assertEquals("obj", r.declaredReference("public.t", "b_zdb_id").via);
+        assertEquals("always", r.declaredReference("public.t", "c_id").resolve);
+        assertEquals("never", r.declaredReference("public.t", "d_id").resolve);
+        assertNull(r.declaredReference("public.t", "zzz"));
+        ChurnRules.Resolver rs = r.resolver("obj");
+        assertEquals("public.otype", rs.lookup);
+        assertEquals("^ZDB-([A-Z]+)-", rs.pattern);
+    }
+
+    @Test
+    public void badReferencesAndResolversAreErrorsWithTheLine() throws Exception {
+        String head = "version: 1\n" + RESOLVER + "tables:\n  public.t:\n    references:\n";
+        assertEquals("bad.yaml:12: 'p.id' is not schema.table.column", error(head + "      a_id: p.id\n"));
+        assertTrue(error(head + "      a_id: {via: nope}\n").contains("via 'nope' names no resolver (resolvers: obj)"));
+        assertEquals("bad.yaml:12: public.t.a_id: give exactly one of 'to: schema.table.column' or 'via: resolver'",
+                error(head + "      a_id: {to: public.p.id, via: obj}\n"));
+        assertEquals("bad.yaml:12: resolve: expected auto, always or never, not 'sometimes'", error(head + "      a_id: {via: obj, resolve: sometimes}\n"));
+        assertEquals("bad.yaml:12: unknown key 'so' in public.t.a_id (expected to, via, resolve)", error(head + "      a_id: {so: x}\n"));
+        assertTrue(error("version: 1\nresolvers:\n  obj:\n    lookup: public.otype\n").contains("resolver obj is missing 'pattern'"));
+        assertTrue(error("version: 1\nresolvers:\n  obj: {lookup: public.o, pattern: '(', key: t, table: h, column: c}\n").contains("bad pattern"));
+        assertTrue(error("version: 1\nresolvers:\n  obj: {lookup: public.o, pattern: x, key: t, table: h, column: c, extra: 1}\n").contains("unknown key 'extra'"));
+    }
+
+    @Test
+    public void theBundledZfinRulesDeclareTheResolverAndTheGffsReferences() throws Exception {
+        ChurnRules r = ChurnColumns.loadRegistry("zfin");
+        assertEquals("public.zdb_object_type", r.resolver("zfin-object").lookup);
+        assertEquals("zfin-object", r.declaredReference("public.record_attribution", "recattrib_data_zdb_id").via);
+        assertEquals("zfin-object", r.declaredReference("public.zdb_active_data", "zactvd_zdb_id").via);
+        assertEquals("public.phenotype_observation_generated.psg_id", r.declaredReference("public.genotype_figure_fast_search", "gffs_psg_id").target);
+        assertEquals("public.phenotype_source_generated.pg_id", r.declaredReference("public.genotype_figure_fast_search", "gffs_pg_id").target);
+    }
+
+    @Test
+    public void aKeyIsAListOfColumnsPerTable() throws Exception {
+        ChurnRules r = rules("  public.t:\n    key: [a, b]\n    exclude: [a_id]\n");
+        assertEquals(java.util.List.of("a", "b"), r.keyOf("public.t"));
+        assertNull(r.keyOf("public.u"));
+        assertEquals("bad.yaml:4: public.t key: expected a list of column names, e.g. [col1, col2]", error("version: 1\ntables:\n  public.t:\n    key: a\n"));
+        assertEquals("bad.yaml:4: public.t key lists a twice", error("version: 1\ntables:\n  public.t:\n    key: [a, a]\n"));
+        assertEquals("bad.yaml:4: public.t key: the list is empty", error("version: 1\ntables:\n  public.t:\n    key: []\n"));
+        ChurnRules zfin = ChurnColumns.loadRegistry("zfin");
+        assertEquals(java.util.List.of("dblink_linked_recid", "dblink_acc_num", "dblink_fdbcont_zdb_id"), zfin.keyOf("public.db_link"));
+        assertEquals(java.util.List.of("recattrib_data_zdb_id", "recattrib_source_zdb_id", "recattrib_source_type"), zfin.keyOf("public.record_attribution"));
+    }
+
+    @Test
+    public void aResolverPatternWithJavaOnlySyntaxIsRefusedAtLoad() throws Exception {
+        for (String[] c : new String[][]{{"(?<t>[A-Z]+)", "a named group"}, {"\\p{Lu}+", "the escape \\p"}, {"[A-Z]*+", "the possessive quantifier *+"}}) {
+            String yaml = "version: 1\nresolvers:\n  r:\n    lookup: public.l\n    pattern: '" + c[0] + "'\n    key: k\n    table: t\n    column: c\n";
+            String m = error(yaml);
+            assertTrue(c[0] + ": " + m, m.contains("which is Java syntax") && m.contains(c[1]));
+        }
+        assertNull(ChurnRules.javaOnlySyntax("^ZDB-([A-Z]+)-"));
+        assertNull(ChurnRules.javaOnlySyntax("\\d+\\+"));   // an escaped plus is not a possessive quantifier
+        assertNull(ChurnRules.javaOnlySyntax("(?<=a)b"));       // lookbehind is PostgreSQL syntax too
     }
 }

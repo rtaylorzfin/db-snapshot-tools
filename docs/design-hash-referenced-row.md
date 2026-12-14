@@ -1,6 +1,6 @@
 # Design: hash the referenced row instead of the id
 
-Status: proposal, not built. Facts below are from ZFIN's database on a dev stack.
+Status: **built in 0.3.0** (`--references=content`; the section "As built" at the end says what was decided while building). Facts below are from ZFIN's database on a dev stack.
 Companion: [design-catalog-rules.md](design-catalog-rules.md) (catalog-derived rules, per-table comparison).
 Rules files are YAML since 0.2.0; examples here use that format.
 
@@ -277,3 +277,54 @@ another table. Section 5 is the answer to that, and should be built with the fea
 3. Recursion with depth limit, cycle and dangling handling.
 4. `changed_via` and the `__ref_hash` columns.
 5. Measure the #2146 tables (ptfs, gffs) against `id` mode; decide whether `content` becomes the default.
+
+## As built (0.3.0)
+
+- **Flags:** `snapshot --references id|content` (default `id`, today's result) and `--reference-depth N`
+  (default 3). `rules --references content` shows what would be resolved and why. `--references=content`
+  with `--across-databases` is refused (content mode is right across databases already; the same-db
+  columns that are references need no special case). The mode is recorded in `rules.tsv` (`# references=`)
+  and `registry.txt`; `compare` refuses two snapshots taken in different modes.
+- **What is a reference:** the rules file's `references:` entries (a `schema.table.column`, or `{to:, via:,
+  resolve:}`), and single-column foreign keys from the catalog. An entry in the rules file wins over the
+  foreign key of the same column, so for #2146's foreign keys on `gffs_psg_id` / `gffs_pg_id` the two agree
+  and the entries in `zfin.yaml` are harmless duplicates; before the keys exist the entries alone work.
+  Both cases are covered by a test (the declared entry and the foreign key resolve to one reference).
+- **When it is resolved** (`resolve: auto`): the target table's own rules exclude its key column
+  (`key churns`). A stable key (a text ZDB id, the common case) stays a plain id. `resolve: always` forces
+  it, `never` turns a catalog foreign key off. With a resolver each type is decided separately: on this
+  stack only DBLINK qualifies, so `record_attribution.recattrib_data_zdb_id` resolves DBLINK and keeps 123
+  other types as ids. The target column must be unique (primary key or unique index), else the snapshot
+  stops and names it (a catalog foreign key is unique by construction).
+- **In SQL:** one CTE per target (`SELECT key AS k, <parent real hash> AS h FROM parent`), a left join per
+  reference, a NULL stays NULL, a dangling id hashes as `dangling`. The parent's hash is computed the same way
+  as its own real hash, recursively; a cycle or the depth limit leaves a reference as an id and is noted in
+  `references.tsv` and on the console. The raw `content_hash` and the plain-id hashes are untouched.
+- **Files:** `references.tsv` (per resolved column: source, what it resolves, dangling count, unmatched
+  count, target tables), and `rows/<t>.rows.tsv` gains `<column>__ref_hash` columns with the value each
+  resolved reference contributed.
+- **Explaining a change:** `comparison.csv` has a `changed_via` column: for a table whose content changed,
+  each resolved reference whose target table also changed, as `column -> table`; the verdict says
+  `[may follow from changed rows it references: ...]`. This is **table level**: it says the parent changed,
+  not which parent row; the row-level view is the `__ref_hash` column of the row files.
+- **Cost on this stack** (one run each, JVM max RSS in brackets): `genotype_figure_fast_search` 187 k rows
+  2.6 s -> 6.8 s (92 MB); `record_attribution` 4.16 M rows 53 s -> 89 s (357 MB), with the db_link join;
+  `pheno_term_fast_search` 4.33 M rows 55 s -> 45 s (370 MB; the join is cheap, the difference is noise).
+  Memory does not grow with table size: the parent hashes live in PostgreSQL.
+- **`record_attribution` unmatched:** 49,803 ids do not match the resolver's pattern or name a type that
+  `zdb_object_type` does not know; they hash as themselves and are counted (0 dangling).
+- **Not done:** composite references; resolving through a view; `changed_via` per row.
+
+## After review (018)
+
+- `--reference-depth N` is **N hops** (0 follows nothing; negatives are refused). It was off by one: 3 followed 4.
+- A parent's CTE is shared between two paths only when the table, key, depth and the tables above it are the
+  same. Sharing by table and key alone made a hash depend on which column the planner met first.
+- A resolved column's signature in `rules.tsv` includes the parent's effective signature (its key when it
+  declares one, else its contributing columns), recursively: `parent rules <hash>` in the column's description.
+  Changing the parent's rules makes the child "not compared" too, instead of changing every child row silently.
+- The resolver's `CASE` casts to text (integer columns work). Its pattern is checked by PostgreSQL when the
+  lookup is read; Java-only syntax (named groups, `\p{..}`, possessive quantifiers) is refused at load.
+- A row whose columns are unchanged but whose referenced row changed is a change in `compare` (it was looked at
+  only through the raw row hash).
+- Without `--catalog` only declared `references:` count; foreign keys are read only with `--catalog`.

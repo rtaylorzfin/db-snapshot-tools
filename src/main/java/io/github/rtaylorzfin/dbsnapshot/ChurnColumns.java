@@ -98,10 +98,20 @@ public final class ChurnColumns {
         String sql = "SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod),\n"
                 + "       EXISTS (SELECT 1 FROM pg_index i\n"
                 + "               WHERE i.indrelid = c.oid AND i.indisprimary\n"
-                + "                 AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum)\n"
+                + "                 AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum),\n"
+                + "       CASE WHEN a.attidentity <> '' THEN 'identity column'\n"
+                + "            WHEN pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' THEN 'default nextval()' END,\n"
+                + "       (SELECT fn.nspname || '.' || fc.relname || '.' || fa.attname\n"
+                + "        FROM pg_constraint k\n"
+                + "        JOIN pg_class fc ON fc.oid = k.confrelid\n"
+                + "        JOIN pg_namespace fn ON fn.oid = fc.relnamespace\n"
+                + "        JOIN pg_attribute fa ON fa.attrelid = k.confrelid AND fa.attnum = k.confkey[1]\n"
+                + "        WHERE k.contype = 'f' AND k.conrelid = c.oid AND array_length(k.conkey, 1) = 1\n"
+                + "          AND k.conkey[1] = a.attnum ORDER BY k.conname LIMIT 1)\n"
                 + "FROM pg_class c\n"
                 + "JOIN pg_namespace n ON n.oid = c.relnamespace\n"
                 + "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped\n"
+                + "LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum\n"
                 + "WHERE c.relkind = 'r'\n"
                 + SchemaFilter.sql(schemas)
                 + (tables.isEmpty() ? "" : "  AND n.nspname || '.' || c.relname = ANY (?)\n")
@@ -120,9 +130,19 @@ public final class ChurnColumns {
                     String schema = rs.getString(1);
                     String table = rs.getString(2);
                     String fqn = schema + "." + table;
-                    ChurnRules.TableColumns tc = out.computeIfAbsent(fqn, k -> new ChurnRules.TableColumns(schema, table));
+                    ChurnRules.TableColumns tc = out.computeIfAbsent(fqn, k -> {
+                        ChurnRules.TableColumns n = new ChurnRules.TableColumns(schema, table);
+                        if (rules.keyOf(k) != null) {
+                            n.key = new ArrayList<>(rules.keyOf(k));
+                        }
+                        return n;
+                    });
                     String col = rs.getString(3);
-                    if (rules.isChurn(fqn, col, rs.getString(4), rs.getBoolean(5))) {
+                    String type = rs.getString(4);
+                    String generated = rs.getString(6);
+                    ChurnRules.Decision dec = rules.decide(fqn, col, type, rs.getBoolean(5), generated);
+                    tc.columns.add(new ChurnRules.ColumnInfo(col, type, dec.churn, dec.source, rules.catalog() ? rs.getString(7) : null, declaredText(rules.declaredReference(fqn, col)), generated != null, rs.getBoolean(5)));
+                    if (dec.churn) {
                         tc.excluded.add(col);
                     } else {
                         tc.meaningful.add(col);
@@ -131,6 +151,10 @@ public final class ChurnColumns {
             }
         }
         return out;
+    }
+
+    private static String declaredText(ChurnRules.RefSpec d) {
+        return d == null ? null : d.via != null ? "via " + d.via : d.target;
     }
 
     /** The schema restriction shared by the table-listing and column queries. */

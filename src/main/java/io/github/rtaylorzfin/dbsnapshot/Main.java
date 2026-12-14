@@ -17,7 +17,8 @@ public final class Main {
             "commands:",
             "  snapshot        write each table's row count and content hash (and optionally rows) to a directory",
             "  compare         compare two snapshot directories into a per-table report",
-            "  churn-columns   show which columns the real hash leaves out for given tables",
+            "  rules           show, per column, whether the real hash counts it and which rule decided",
+            "  churn-columns   (deprecated: rules --format pipe) the excluded and meaningful columns per table",
             "  registries      list the rules files bundled in the jar (--registry NAME); 'registries show NAME' prints one",
             "",
             "Run a command with --help for its flags. --version prints the version.");
@@ -35,6 +36,8 @@ public final class Main {
                 return CompareCli.run(rest, env, out, err);
             case "registries":
                 return RegistriesCli.run(rest, env, out, err);
+            case "rules":
+                return RulesCli.run(rest, env, out, err);
             case "churn-columns":
                 return ChurnColumnsCli.run(rest, env, out, err);
             case "--version":

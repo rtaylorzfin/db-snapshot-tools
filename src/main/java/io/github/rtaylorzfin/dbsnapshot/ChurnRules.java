@@ -134,9 +134,10 @@ public class ChurnRules {
                     sawVersion = true;
                     break;
                 case "tables":
+                case "resolvers":
                     break;
                 default:
-                    throw error(source, t.getKeyNode(), "unknown top-level key '" + key + "' (expected version, tables)");
+                    throw error(source, t.getKeyNode(), "unknown top-level key '" + key + "' (expected version, tables, resolvers)");
             }
         }
         if (!sawVersion) {
@@ -144,6 +145,10 @@ public class ChurnRules {
         }
         ChurnRules rules = new ChurnRules();
         for (NodeTuple t : top.getValue()) {
+            if ("resolvers".equals(((ScalarNode) t.getKeyNode()).getValue())) {
+                parseResolvers(t.getValueNode(), source, rules);
+                continue;
+            }
             if (!"tables".equals(((ScalarNode) t.getKeyNode()).getValue())) {
                 continue;
             }
@@ -158,9 +163,31 @@ public class ChurnRules {
                 Map<String, String> seen = new HashMap<>();
                 for (NodeTuple rt : mapping(tt.getValueNode(), source, table).getValue()) {
                     String type = scalar(rt.getKeyNode(), source, "a rule type");
+                    if (type.equals("references")) {
+                        parseReferences(rt.getValueNode(), source, table, rules);
+                        continue;
+                    }
+                    if (type.equals("key")) {
+                        if (!(rt.getValueNode() instanceof SequenceNode)) {
+                            throw error(source, rt.getValueNode(), table + " key: expected a list of column names, e.g. [col1, col2]");
+                        }
+                        List<String> key = new ArrayList<>();
+                        for (Node cn : ((SequenceNode) rt.getValueNode()).getValue()) {
+                            String col = scalar(cn, source, "a column name in " + table + " key");
+                            if (key.contains(col)) {
+                                throw error(source, cn, table + " key lists " + col + " twice");
+                            }
+                            key.add(col);
+                        }
+                        if (key.isEmpty()) {
+                            throw error(source, rt.getValueNode(), table + " key: the list is empty");
+                        }
+                        rules.keys.put(table, key);
+                        continue;
+                    }
                     if (!RULE_TYPES.contains(type)) {
                         throw error(source, rt.getKeyNode(), "unknown rule type '" + type + "' for " + table
-                                + " (expected exclude, include or same-db)");
+                                + " (expected exclude, include, same-db, references or key)");
                     }
                     if (!(rt.getValueNode() instanceof SequenceNode)) {
                         throw error(source, rt.getValueNode(), table + " " + type
@@ -178,7 +205,177 @@ public class ChurnRules {
                 }
             }
         }
+        for (Map.Entry<String, RefSpec> e : rules.refs.entrySet()) {
+            RefSpec r = e.getValue();
+            if (r.via != null && !rules.resolvers.containsKey(r.via)) {
+                throw new UsageException(source + ": " + e.getKey().replace('|', '.') + ": via '" + r.via + "' names no resolver (resolvers: "
+                        + (rules.resolvers.isEmpty() ? "none defined" : String.join(", ", rules.resolvers.keySet())) + ")");
+            }
+        }
         return rules;
+    }
+
+    private static final List<String> RESOLVE_MODES = List.of("auto", "always", "never");
+    private static final Pattern QUALIFIED_COLUMN = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*");
+
+    /** A declared reference: a column whose value points at another table's key. */
+    public static final class RefSpec {
+        /** "schema.table.column" the value points at, or null when {@link #via} is set. */
+        public final String target;
+        /** Name of a resolver (ids of any object type), or null. */
+        public final String via;
+        /** auto (resolve when the target's key churns), always or never. */
+        public final String resolve;
+
+        RefSpec(String target, String via, String resolve) {
+            this.target = target;
+            this.via = via;
+            this.resolve = resolve;
+        }
+    }
+
+    /** A named lookup that maps an id's type to the table and column that hold ids of that type. */
+    public static final class Resolver {
+        public final String name;
+        public final String lookup;
+        public final String pattern;
+        public final String key;
+        public final String table;
+        public final String column;
+
+        Resolver(String name, String lookup, String pattern, String key, String table, String column) {
+            this.name = name;
+            this.lookup = lookup;
+            this.pattern = pattern;
+            this.key = key;
+            this.table = table;
+            this.column = column;
+        }
+    }
+
+    private final Map<String, List<String>> keys = new java.util.LinkedHashMap<>();
+
+    /** The natural key the rules file declares for this table, or null. */
+    public List<String> keyOf(String schemaTable) {
+        return keys.get(schemaTable);
+    }
+
+    private final Map<String, RefSpec> refs = new java.util.LinkedHashMap<>();
+    private final Map<String, Resolver> resolvers = new java.util.LinkedHashMap<>();
+
+    /** The reference the rules file declares for this column, or null. */
+    public RefSpec declaredReference(String schemaTable, String column) {
+        return refs.get(schemaTable + "|" + column);
+    }
+
+    public Resolver resolver(String name) {
+        return resolvers.get(name);
+    }
+
+    public Map<String, Resolver> resolvers() {
+        return resolvers;
+    }
+
+    private static void parseReferences(Node node, String source, String table, ChurnRules rules) {
+        for (NodeTuple t : mapping(node, source, table + " references").getValue()) {
+            String col = scalar(t.getKeyNode(), source, "a column name in " + table + " references");
+            Node v = t.getValueNode();
+            RefSpec spec;
+            if (v instanceof ScalarNode) {
+                spec = new RefSpec(qualified(source, v, ((ScalarNode) v).getValue()), null, "auto");
+            } else {
+                String to = null;
+                String via = null;
+                String resolve = "auto";
+                for (NodeTuple f : mapping(v, source, table + "." + col).getValue()) {
+                    String fk = scalar(f.getKeyNode(), source, "a key of " + table + "." + col);
+                    String fv = scalar(f.getValueNode(), source, table + "." + col + " " + fk);
+                    switch (fk) {
+                        case "to":
+                            to = qualified(source, f.getValueNode(), fv);
+                            break;
+                        case "via":
+                            via = fv;
+                            break;
+                        case "resolve":
+                            if (!RESOLVE_MODES.contains(fv)) {
+                                throw error(source, f.getValueNode(), "resolve: expected auto, always or never, not '" + fv + "'");
+                            }
+                            resolve = fv;
+                            break;
+                        default:
+                            throw error(source, f.getKeyNode(), "unknown key '" + fk + "' in " + table + "." + col + " (expected to, via, resolve)");
+                    }
+                }
+                if ((to == null) == (via == null)) {
+                    throw error(source, v, table + "." + col + ": give exactly one of 'to: schema.table.column' or 'via: resolver'");
+                }
+                spec = new RefSpec(to, via, resolve);
+            }
+            rules.refs.put(table + "|" + col, spec);
+        }
+    }
+
+    private static String qualified(String source, Node at, String s) {
+        if (!QUALIFIED_COLUMN.matcher(s).matches()) {
+            throw error(source, at, "'" + s + "' is not schema.table.column");
+        }
+        return s;
+    }
+
+    private static void parseResolvers(Node node, String source, ChurnRules rules) {
+        if (node instanceof ScalarNode && ((ScalarNode) node).getValue().isEmpty()) {
+            return;
+        }
+        for (NodeTuple t : mapping(node, source, "resolvers").getValue()) {
+            String name = scalar(t.getKeyNode(), source, "a resolver name");
+            Map<String, String> f = new HashMap<>();
+            for (NodeTuple ft : mapping(t.getValueNode(), source, "resolver " + name).getValue()) {
+                String k = scalar(ft.getKeyNode(), source, "a key of resolver " + name);
+                if (!List.of("lookup", "pattern", "key", "table", "column").contains(k)) {
+                    throw error(source, ft.getKeyNode(), "unknown key '" + k + "' in resolver " + name
+                            + " (expected lookup, pattern, key, table, column)");
+                }
+                f.put(k, scalar(ft.getValueNode(), source, "resolver " + name + " " + k));
+            }
+            for (String k : List.of("lookup", "pattern", "key", "table", "column")) {
+                if (!f.containsKey(k)) {
+                    throw error(source, t.getValueNode(), "resolver " + name + " is missing '" + k + "'");
+                }
+            }
+            if (!f.get("lookup").matches("[A-Za-z0-9_]+\\.[A-Za-z0-9_]+")) {
+                throw error(source, t.getValueNode(), "resolver " + name + ": lookup '" + f.get("lookup") + "' is not a schema.table name");
+            }
+            try {
+                Pattern.compile(f.get("pattern"));
+            } catch (java.util.regex.PatternSyntaxException e) {
+                throw error(source, t.getValueNode(), "resolver " + name + ": bad pattern: " + e.getDescription());
+            }
+            // the pattern runs in PostgreSQL, not Java: refuse the Java-only syntax PostgreSQL would reject
+            String javaOnly = javaOnlySyntax(f.get("pattern"));
+            if (javaOnly != null) {
+                throw error(source, t.getValueNode(), "resolver " + name + ": pattern uses " + javaOnly + ", which is Java syntax; the pattern runs as a PostgreSQL regular expression");
+            }
+            rules.resolvers.put(name, new Resolver(name, f.get("lookup"), f.get("pattern"), f.get("key"), f.get("table"), f.get("column")));
+        }
+    }
+
+    /** Names the first thing in a regex that Java accepts and PostgreSQL does not (the database check is the final word). */
+    static String javaOnlySyntax(String pattern) {
+        java.util.regex.Matcher m = Pattern.compile("\\\\.|\\(\\?<[A-Za-z]|[*+?}]\\+").matcher(pattern);
+        while (m.find()) {
+            String g = m.group();
+            if (g.startsWith("\\")) {
+                if ("pPhHRXQEGzZ".indexOf(g.charAt(1)) >= 0) {
+                    return "the escape " + g;
+                }
+            } else if (g.startsWith("(?<")) {
+                return "a named group (" + g + "...)";
+            } else {
+                return "the possessive quantifier " + g;
+            }
+        }
+        return null;
     }
 
     private static MappingNode mapping(Node n, String source, String what) {
@@ -223,20 +420,102 @@ public class ChurnRules {
         return directives.get(schemaTable + "|" + column);
     }
 
+    /**
+     * Whether the PostgreSQL catalog is consulted: generated (identity / nextval) columns are excluded and
+     * single-column foreign keys count as references. Opt-in ({@code --catalog}); off is the 0.2 behaviour.
+     */
+    private boolean catalog = false;
+
+    public ChurnRules catalog(boolean on) {
+        this.catalog = on;
+        return this;
+    }
+
+    public boolean catalog() {
+        return catalog;
+    }
+
+    /** A column's verdict: churn or meaningful, and the rule that decided it. */
+    public static final class Decision {
+        public final boolean churn;
+        public final String source;
+
+        Decision(boolean churn, String source) {
+            this.churn = churn;
+            this.source = source;
+        }
+    }
+
     /** Is this column churn? {@code type} is the {@code format_type} text. */
     public boolean isChurn(String schemaTable, String column, String type, boolean solePrimaryKey) {
+        return decide(schemaTable, column, type, solePrimaryKey, null).churn;
+    }
+
+    /** The name rules only (no catalog, no rules file): used to say what a rules file adds. */
+    public static Decision nameRules(String column, String type, boolean solePrimaryKey) {
         boolean isInt = INT_TYPE.matcher(type).matches();
-        boolean ex = TIME_TYPE.matcher(type).matches()
-                || (isInt && ID_NAME.matcher(column).find())
-                || (isInt && solePrimaryKey);
-        String d = directive(schemaTable, column);
-        if (EXCLUDE.equals(d) || (SAME_DB.equals(d) && acrossDatabases)) {
-            ex = true;
+        if (TIME_TYPE.matcher(type).matches()) {
+            return new Decision(true, "name rule: date/time");
         }
-        if (INCLUDE.equals(d) || (SAME_DB.equals(d) && !acrossDatabases)) {
-            ex = false;
+        if (isInt && ID_NAME.matcher(column).find()) {
+            return new Decision(true, "name rule: integer id");
         }
-        return ex;
+        if (isInt && solePrimaryKey) {
+            return new Decision(true, "name rule: sole integer primary key");
+        }
+        return new Decision(false, "default: hashed");
+    }
+
+    /**
+     * The layers in order: name rules, then the catalog ({@code generated} is "identity" or
+     * "default nextval()" for a column the database generates, else null), then the rules file.
+     */
+    public Decision decide(String schemaTable, String column, String type, boolean solePrimaryKey, String generated) {
+        Decision d = nameRules(column, type, solePrimaryKey);
+        if (catalog && generated != null) {
+            d = new Decision(true, d.churn ? d.source : "catalog: " + generated);
+        }
+        String r = directive(schemaTable, column);
+        if (EXCLUDE.equals(r)) {
+            d = new Decision(true, "rules file: exclude");
+        } else if (SAME_DB.equals(r)) {
+            d = new Decision(acrossDatabases, "rules file: same-db (" + (acrossDatabases ? "excluded across databases" : "included within one database") + ")");
+        } else if (INCLUDE.equals(r)) {
+            d = new Decision(false, "rules file: include");
+        }
+        return d;
+    }
+
+    /** One column of a table with its role: hashed or excluded, the rule that decided, and the foreign key it carries, if any. */
+    public static final class ColumnInfo {
+        public final String name;
+        public final String type;
+        public final boolean excluded;
+        public final String source;
+        public final boolean generated;
+        /** The foreign key from the catalog: "schema.table.column", or null. {@link #references} says what is shown. */
+        public final String catalogReferences;
+        /** What the column references, as shown by {@code rules} and recorded in rules.tsv; null if nothing. */
+        public final String references;
+        /** Set when --references=content hashes this column as the referenced row's content. */
+        public String resolution;
+        /** The sole column of an integer primary key (what the name rules need to know). */
+        public final boolean solePk;
+
+        public ColumnInfo(String name, String type, boolean excluded, String source, String catalogReferences, String declared, boolean generated, boolean solePk) {
+            this.solePk = solePk;
+            this.name = name;
+            this.type = type;
+            this.excluded = excluded;
+            this.source = source;
+            this.catalogReferences = catalogReferences;
+            this.references = declared != null ? declared : catalogReferences;
+            this.generated = generated;
+        }
+
+        public String role() {
+            return resolution != null ? "resolved" : excluded ? "excluded" : "hashed";
+        }
     }
 
     /** One table's columns, split into churn and meaningful, in attnum order. */
@@ -245,6 +524,10 @@ public class ChurnRules {
         public final String table;
         public final List<String> excluded = new ArrayList<>();
         public final List<String> meaningful = new ArrayList<>();
+        /** The natural key columns declared for this table (empty when none). */
+        public List<String> key = new ArrayList<>();
+        /** Every column in attnum order, with its role and source. */
+        public final List<ColumnInfo> columns = new ArrayList<>();
 
         public TableColumns(String schema, String table) {
             this.schema = schema;

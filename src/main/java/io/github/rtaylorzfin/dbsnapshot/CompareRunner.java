@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -35,7 +36,7 @@ public class CompareRunner {
     public static final String COMPARISON = "comparison.csv";
     static final String CHURN_HEADER = "schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
             + "real_rows_added,real_rows_removed,excluded_cols,status,"
-            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without";
+            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared,changed_via,key,updated,ambiguous,null_key_rows,schema_note";
     static final String COUNTS_HEADER = "schema_name,table_name,before_count,after_count,delta,real_status,excluded_cols,status";
 
     /** One line of summary.csv. */
@@ -62,6 +63,18 @@ public class CompareRunner {
         Long dupRemoved, lostRemoved, dupAdded, newAdded;
         /** Columns left out of the comparison only because of --across-databases (registry same-db lines); "" if none. */
         String judgedWithout = "";
+        /** Why this table was not compared (its rules differ between the snapshots), or "". */
+        String notCompared = "";
+        /** Referenced tables whose own content changed, which may be why this table's rows changed ("column -> table"). */
+        String changedVia = "";
+        /** The natural key both snapshots declared for this table ("a,b"), or "". */
+        String key = "";
+        Long updated, ambiguous;
+        /** Rows with a NULL in a key column, "before/after" (not paired by key); empty when none. */
+        String nullKeys = "";
+        /** "schema differs: column x only in after": a column on one side only; not a rules difference. */
+        String schemaNote = "";
+        KeyedCompare keyed;
 
         long total() {
             if (realAdded != null) {
@@ -128,6 +141,9 @@ public class CompareRunner {
         return a.compareTo(b);
     }
 
+    /** Whether keyed tables spill the rows to list (a rows comparison was asked for and both snapshots have rows). */
+    private boolean spillRows;
+
     public Verdict run() throws IOException {
         try {
             return compare();
@@ -149,7 +165,26 @@ public class CompareRunner {
         }
         String[] bReg = SnapshotRunner.readRegistry(before);
         String[] aReg = SnapshotRunner.readRegistry(after);
-        if ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1]))) {
+        RulesFile bRules = RulesFile.read(before);
+        RulesFile aRules = RulesFile.read(after);
+        boolean perTable = bRules != null && aRules != null;
+        if (perTable) {
+            String bc = bRules.header.getOrDefault("catalog", "off");
+            String ac = aRules.header.getOrDefault("catalog", "off");
+            String br = bRules.header.getOrDefault("references", "id");
+            String ar = aRules.header.getOrDefault("references", "id");
+            if (!br.equals(ar)) {
+                throw new UsageException("the snapshots hash references differently (before: --references=" + br + ", after: --references=" + ar
+                        + "), which changes how every table with a reference is read, so they cannot be compared."
+                        + " Retake one of them with the same --references.");
+            }
+            if (!bc.equals(ac)) {
+                throw new UsageException("the snapshots differ in whether the database catalog was read (before: catalog " + bc
+                        + ", after: catalog " + ac + "), which changes how every table is read, so they cannot be compared."
+                        + " Retake one of them with the same --catalog setting.");
+            }
+        }
+        if (!perTable && ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1])))) {
             throw new UsageException("the snapshots were taken with different rules (before: " + describe(bReg)
                     + ", after: " + describe(aReg) + "), so their real hashes leave out different columns and cannot be compared."
                     + " Each snapshot keeps the rules it used: diff " + rulesFile(before) + " " + rulesFile(after)
@@ -157,6 +192,10 @@ public class CompareRunner {
         }
         out.println("Rules (before): " + rulesLine(bReg));
         out.println("Rules (after):  " + rulesLine(aReg));
+        if (perTable && bReg != null && aReg != null && !bReg[1].equals(aReg[1])) {
+            out.println("The rules files differ (" + rulesFile(before) + " and " + rulesFile(after)
+                    + "): a table whose rules differ is not compared; the others are.");
+        }
         Map<String, String> sameDb = SnapshotRunner.readSameDbLeftOut(after);
         sameDb.putAll(SnapshotRunner.readSameDbLeftOut(before));
         out.println("Churn mode: " + bMode + (bMode.equals(SnapshotRunner.MODE_ACROSS_DATABASES)
@@ -166,6 +205,7 @@ public class CompareRunner {
         boolean rowsPossible = writeRows && churn && Files.isDirectory(before.resolve(SnapshotRunner.ROWS))
                 && Files.isDirectory(after.resolve(SnapshotRunner.ROWS));
         Perms.createDirectories(outDir);
+        spillRows = rowsPossible;
         Path rowsOut = outDir.resolve(SnapshotRunner.ROWS);
 
         TreeMap<String, Snap> keys = new TreeMap<>(CompareRunner::compareNames);
@@ -193,16 +233,37 @@ public class CompareRunner {
             } else {
                 r.realStatus = b.realHash.equals(a.realHash) ? "unchanged" : "changed";
             }
-            r.status = b == null ? "added" : a == null ? "removed" : !b.contentHash.equals(a.contentHash) ? "changed" : "unchanged";
+            if (perTable && b != null && a != null) {
+                String why = RulesFile.difference(bRules, aRules, k);
+                if (why != null) {
+                    r.notCompared = why;
+                }
+                String schema = RulesFile.schemaDifference(bRules, aRules, k);
+                if (schema != null) {
+                    r.schemaNote = schema;
+                }
+            }
+            if (perTable && r.notCompared.isEmpty()) {
+                r.key = aRules.header.getOrDefault("key." + k, "");
+            }
+            // raw content equal but real hash different happens with --references=content: the row is the same
+            // but what it points at changed
+            r.status = b == null ? "added" : a == null ? "removed"
+                    : !b.contentHash.equals(a.contentHash) || r.realStatus.equals("changed") ? "changed" : "unchanged";
             if (churn) {
                 fillChurn(r);
                 if (rowsPossible && !r.status.equals("unchanged") && r.realStatus.equals("changed")) {
                     writeChangedRows(r, rowsOut);
                 }
+                if (r.keyed != null) {   // release the table's state and its spill files before the next table
+                    r.keyed.cleanup();
+                    r.keyed = null;
+                }
             }
             rows.add(r);
         }
 
+        explainChanges(rows);
         List<Row> sorted = new ArrayList<>(rows);
         if (churn) {
             sorted.sort(Comparator.comparingLong(Row::total).reversed());   // stable: ties stay in name order
@@ -217,7 +278,7 @@ public class CompareRunner {
                 if (churn) {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.rowsAdded, r.rowsRemoved,
                             r.realAdded, r.realRemoved, r.excluded, r.status,
-                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout);
+                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared, r.changedVia, r.key, blank(r.updated), blank(r.ambiguous), r.nullKeys, r.schemaNote);
                 } else {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.realStatus, r.excluded, r.status);
                 }
@@ -228,6 +289,34 @@ public class CompareRunner {
         out.println();
         out.println(v.line);
         return v;
+    }
+
+    /** With --references=content: say which changed rows may follow from a change in the rows they reference. */
+    private void explainChanges(List<Row> rows) throws IOException {
+        Path f = after.resolve(SnapshotRunner.REFERENCES_FILE);
+        if (!Files.isRegularFile(f)) {
+            return;
+        }
+        Map<String, Row> byName = new HashMap<>();
+        for (Row r : rows) {
+            byName.put(r.schema + "." + r.table, r);
+        }
+        for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+            String[] p = line.split("\t", -1);
+            if (line.startsWith("#") || p.length < 7 || p[0].equals("table")) {
+                continue;
+            }
+            Row child = byName.get(p[0]);
+            if (child == null || child.newAdded == null || child.lostRemoved == null || child.newAdded + child.lostRemoved == 0) {
+                continue;
+            }
+            for (String parent : p[6].split(";")) {
+                Row pr = byName.get(parent);
+                if (pr != null && pr.newAdded != null && pr.lostRemoved != null && pr.newAdded + pr.lostRemoved > 0) {
+                    child.changedVia += (child.changedVia.isEmpty() ? "" : "; ") + p[1] + " -> " + parent;
+                }
+            }
+        }
     }
 
     private static Object blank(Long v) {
@@ -248,6 +337,8 @@ public class CompareRunner {
         static Verdict of(List<Row> rows, boolean churn) {
             List<String> changed = new ArrayList<>();
             List<String> unknown = new ArrayList<>();
+            List<String> notCompared = new ArrayList<>();
+            List<String> schemaDiffers = new ArrayList<>();
             List<String> dupRemoved = new ArrayList<>();
             List<String> dupAdded = new ArrayList<>();
             long dupRemovedTotal = 0;
@@ -256,20 +347,23 @@ public class CompareRunner {
             boolean anyJudged = false;
             for (Row r : rows) {
                 String fqn = r.schema + "." + r.table;
+                if (!r.schemaNote.isEmpty() && churn) {
+                    schemaDiffers.add(fqn + " (" + r.schemaNote + ")");
+                }
                 if (r.status.equals("unchanged")) {
                     continue;
                 }
                 if (!r.judgedWithout.isEmpty()) {
                     anyJudged = true;
                 }
-                if (!churn) {
+                if (!r.notCompared.isEmpty() && churn) {
+                    notCompared.add(fqn + " (" + r.notCompared + ")");
+                } else if (!churn) {
                     unknown.add(fqn);
                 } else if (r.newAdded == null) {
                     unknown.add(fqn);
-                } else if (r.lostRemoved + r.newAdded > 0) {
-                    changed.add(fqn + " (" + (r.newAdded > 0 ? "+" + String.format(java.util.Locale.US, "%,d", r.newAdded) + " added" : "")
-                            + (r.newAdded > 0 && r.lostRemoved > 0 ? ", " : "")
-                            + (r.lostRemoved > 0 ? "-" + String.format(java.util.Locale.US, "%,d", r.lostRemoved) + " lost" : "") + ")");
+                } else if (r.lostRemoved + r.newAdded + (r.updated == null ? 0 : r.updated) + (r.ambiguous == null ? 0 : r.ambiguous) > 0) {
+                    changed.add(fqn + (r.changedVia.isEmpty() ? "" : " [may follow from changed rows it references: " + r.changedVia + "]") + " (" + String.join(", ", changeParts(r)) + ")");
                 } else {
                     if (r.dupRemoved > 0) {
                         dupRemoved.add(fqn + judged(r));
@@ -289,7 +383,7 @@ public class CompareRunner {
                         + unknown.size() + " of " + total + " tables differ: " + list(unknown));
             }
             StringBuilder sb = new StringBuilder("VERDICT: ");
-            if (changed.isEmpty() && unknown.isEmpty()) {
+            if (changed.isEmpty() && unknown.isEmpty() && notCompared.isEmpty() && schemaDiffers.isEmpty()) {
                 sb.append(anyJudged ? "no content added or lost at the level compared" : "no content added or lost");
                 if (dupRemovedTotal > 0) {
                     sb.append(String.format(java.util.Locale.US, "; %,d duplicate %s removed (%s)", dupRemovedTotal, dupRemovedTotal == 1 ? "copy" : "copies", list(dupRemoved)));
@@ -306,7 +400,40 @@ public class CompareRunner {
                 sb.append(changed.isEmpty() ? "" : "; ").append("could not be determined for ").append(unknown.size())
                         .append(unknown.size() == 1 ? " table: " : " tables: ").append(list(unknown));
             }
+            if (!notCompared.isEmpty()) {
+                sb.append(changed.isEmpty() && unknown.isEmpty() ? "" : "; ").append("not compared (rules differ) in ").append(notCompared.size())
+                        .append(notCompared.size() == 1 ? " table: " : " tables: ").append(list(notCompared));
+            }
+            if (!schemaDiffers.isEmpty()) {
+                sb.append(changed.isEmpty() && unknown.isEmpty() && notCompared.isEmpty() ? "" : "; ").append("schema differs in ").append(schemaDiffers.size())
+                        .append(schemaDiffers.size() == 1 ? " table: " : " tables: ").append(list(schemaDiffers));
+            }
             return new Verdict(true, sb.toString());
+        }
+
+        private static List<String> changeParts(Row r) {
+            java.util.Locale us = java.util.Locale.US;
+            List<String> parts = new ArrayList<>();
+            if (r.newAdded > 0) {
+                parts.add("+" + String.format(us, "%,d", r.newAdded) + " added");
+            }
+            if (r.lostRemoved > 0) {
+                parts.add("-" + String.format(us, "%,d", r.lostRemoved) + " lost");
+            }
+            if (r.updated != null && r.updated > 0) {
+                parts.add("~" + String.format(us, "%,d", r.updated) + " updated");
+            }
+            if (r.ambiguous != null && r.ambiguous > 0) {
+                parts.add(String.format(us, "%,d", r.ambiguous) + " ambiguous key" + (r.ambiguous == 1 ? "" : "s"));
+            }
+            // with a change the extra copies are worth a word, not a clause of their own
+            if (r.updated != null && r.dupRemoved > 0) {
+                parts.add(String.format(us, "%,d", r.dupRemoved) + " duplicate " + (r.dupRemoved == 1 ? "copy" : "copies") + " removed");
+            }
+            if (r.updated != null && r.dupAdded > 0) {
+                parts.add(String.format(us, "%,d", r.dupAdded) + " duplicate " + (r.dupAdded == 1 ? "copy" : "copies") + " added");
+            }
+            return parts;
         }
 
         private static String judged(Row r) {
@@ -331,6 +458,11 @@ public class CompareRunner {
         Path bf = before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         Path af = after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         return SortedMerge.countDifferences(open(bf), open(af));
+    }
+
+    /** The hash files the real hash is in: real.md5 when both snapshots have it (excluded columns or resolved references), else md5. */
+    private String realExt(String fqn) {
+        return bothExist(fqn, "real.md5") ? "real.md5" : "md5";
     }
 
     private boolean bothExist(String fqn, String ext) {
@@ -374,8 +506,21 @@ public class CompareRunner {
             r.newAdded = 0L;
             return;
         }
-        boolean noExcl = r.excluded == null || r.excluded.isEmpty();
-        String ext = noExcl ? "md5" : "real.md5";
+        if (!r.key.isEmpty() && r.realStatus.equals("changed") && bothExist(fqn, "key.md5")) {
+            Path spill = spillRows ? Files.createTempDirectory(outDir, ".spill-") : null;
+            KeyedCompare k = KeyedCompare.run(open(before.resolve(SnapshotRunner.HASHES).resolve(fqn + ".key.md5")),
+                    open(after.resolve(SnapshotRunner.HASHES).resolve(fqn + ".key.md5")), spill);
+            r.keyed = k;
+            r.nullKeys = k.nullKeyBefore + k.nullKeyAfter == 0 ? "" : k.nullKeyBefore + "/" + k.nullKeyAfter;
+            r.dupRemoved = k.dupRemoved;
+            r.lostRemoved = k.lost;
+            r.dupAdded = k.dupAdded;
+            r.newAdded = k.added;
+            r.updated = k.updated;
+            r.ambiguous = k.ambiguousGroups;
+            return;
+        }
+        String ext = realExt(fqn);
         if (r.realStatus.equals("changed") && bothExist(fqn, ext)) {
             long[] c = SortedMerge.classify(open(before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)),
                     open(after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)));
@@ -399,13 +544,13 @@ public class CompareRunner {
                 if (r.realStatus.equals("unchanged")) {
                     r.realAdded = 0L;
                     r.realRemoved = 0L;
-                } else if (r.realStatus.equals("changed") && noExcl) {
-                    r.realAdded = r.rowsAdded;
-                    r.realRemoved = r.rowsRemoved;
                 } else if (r.realStatus.equals("changed") && bothExist(fqn, "real.md5")) {
                     long[] d = diff(fqn, "real.md5");
                     r.realAdded = d[0];
                     r.realRemoved = d[1];
+                } else if (r.realStatus.equals("changed") && noExcl) {
+                    r.realAdded = r.rowsAdded;
+                    r.realRemoved = r.rowsRemoved;
                 }
                 break;
             }
@@ -432,12 +577,17 @@ public class CompareRunner {
     /** Rows whose real hash is on one side only. A table on one side only counts the other side as empty. */
     private void writeChangedRows(Row r, Path rowsOut) throws IOException {
         String fqn = r.schema + "." + r.table;
-        String ext = (r.excluded == null || r.excluded.isEmpty()) ? "md5" : "real.md5";
+        String ext = realExt(fqn);
         Path bh = before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         Path ah = after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         Path brows = before.resolve(SnapshotRunner.ROWS).resolve(fqn + ".rows.tsv");
         Path arows = after.resolve(SnapshotRunner.ROWS).resolve(fqn + ".rows.tsv");
         if (!Files.isRegularFile(brows) && !Files.isRegularFile(arows)) {
+            return;
+        }
+        if (r.keyed != null) {
+            KeyedDetail.write(r.keyed, brows, arows, fqn, KeyedDetail.list(r.key),
+                    new java.util.HashSet<>(java.util.Arrays.asList(r.excluded == null || r.excluded.isEmpty() ? new String[0] : r.excluded.split(";"))), rowsOut);
             return;
         }
         selectInto(ah, bh, arows, rowsOut.resolve(fqn + ".added.tsv"));
@@ -498,6 +648,19 @@ public class CompareRunner {
         }
         out.println();
         out.println("wrote comparison CSV: " + csv);
+        for (Row r : rows) {
+            if (r.updated != null && (r.updated > 0 || (r.ambiguous != null && r.ambiguous > 0))) {
+                out.println("keyed " + r.schema + "." + r.table + " [" + r.key + "]: ~" + r.updated + " updated, " + r.ambiguous
+                        + " ambiguous key(s); see rows/" + r.schema + "." + r.table + ".updated.tsv and .ambiguous.tsv");
+            }
+            if (!r.nullKeys.isEmpty()) {
+                out.println("keyed " + r.schema + "." + r.table + " [" + r.key + "]: rows with a NULL in a key column (before/after): " + r.nullKeys
+                        + "; they are not paired by key, only by content");
+            }
+            if (!r.schemaNote.isEmpty()) {
+                out.println("note " + r.schema + "." + r.table + ": " + r.schemaNote);
+            }
+        }
         if (churn) {
             out.println("(with exact raw + real rows_added / rows_removed churn columns, and the split of the real churn:");
             out.println(" dup_rm / dup_add = extra copies of a row that exists on both sides removed / added;");
@@ -511,7 +674,7 @@ public class CompareRunner {
             long tables = 0;
             if (Files.isDirectory(rowsOut)) {
                 try (var s = Files.list(rowsOut)) {
-                    tables = s.map(p -> p.getFileName().toString().replaceAll("\\.(added|removed)\\.tsv$", "")).distinct().count();
+                    tables = s.map(p -> p.getFileName().toString().replaceAll("\\.(added|removed|updated|ambiguous)\\.tsv$", "")).distinct().count();
                 }
             }
             out.println("wrote changed rows for " + tables + " table(s) to: " + rowsOut);

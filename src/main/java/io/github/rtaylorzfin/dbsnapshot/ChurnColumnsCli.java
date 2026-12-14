@@ -11,7 +11,7 @@ public final class ChurnColumnsCli {
     }
 
     static final String USAGE = String.join("\n",
-            "usage: db-snapshot-tools churn-columns [options] [schema.table ...]",
+            "usage: db-snapshot-tools churn-columns [options] [schema.table ...]   (deprecated: use rules --format pipe)",
             "",
             "Print one line per table: schema|table|excluded_cols|meaningful_cols (columns ';'-separated).",
             "  --schemas s1,s2   only these schemas (default: all user schemas)   [SCHEMAS]",
@@ -26,27 +26,19 @@ public final class ChurnColumnsCli {
     }
 
     public static int run(String[] argv, Map<String, String> env, PrintStream out, PrintStream err) {
-        try {
-            CliArgs a = CliArgs.parse(spec(), argv, env);
-            if (a.has("help")) {
-                out.println(USAGE);
-                return 0;
-            }
-            ChurnRules rules = ChurnColumns.loadRegistry(a.get("registry"))
-                    .acrossDatabases(a.has("across-databases"));
-            try (Connection c = SnapshotDb.connect(a, env)) {
-                for (ChurnRules.TableColumns t : ChurnColumns.resolve(c, CliArgs.splitList(a.get("schemas")), a.positional(), rules).values()) {
-                    out.println(t.schema + "|" + t.table + "|" + t.excludedList() + "|" + t.meaningfulList());
-                }
-            }
-            return 0;
-        } catch (UsageException e) {
-            err.println("db-snapshot-tools churn-columns: " + e.getMessage());
-            return 2;
-        } catch (Exception e) {
-            err.println("db-snapshot-tools churn-columns: " + e);
-            return 1;
+        if (argv.length > 0 && !(argv.length == 1 && argv[0].equals("--help"))) {
+            err.println("db-snapshot-tools churn-columns: deprecated, use 'rules --format pipe' (this alias will go in a later release)");
         }
+        String[] forwarded = new String[argv.length + 2];
+        forwarded[0] = "--format";
+        forwarded[1] = "pipe";
+        System.arraycopy(argv, 0, forwarded, 2, argv.length);
+        return argv.length == 1 && argv[0].equals("--help") ? run0(argv, env, out, err) : RulesCli.run("churn-columns", forwarded, env, out, err);
+    }
+
+    private static int run0(String[] argv, Map<String, String> env, PrintStream out, PrintStream err) {
+        out.println(USAGE);
+        return 0;
     }
 
     public static void main(String[] args) {

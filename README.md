@@ -67,6 +67,7 @@ Writes under `--outdir` (created with parents; there is no default location):
 summary.csv                       one row per table: row count, content hash, excluded columns, real hash
 mode.txt                          same-db or across-databases (see below)
 registry.txt                      the rules used: name, origin, SHA-256 of the rules, same-db columns left out
+rules.tsv                         the rules each column had: role, the rule that decided it, foreign key (see `rules`)
 rules.yaml                        a copy of the rules file used, byte for byte (a one-line comment with no --registry)
 hashes/<schema>.<table>.md5       sorted per-row hashes                      (--with-hashes)
 hashes/<schema>.<table>.real.md5  same, over the meaningful columns          (tables with churn columns)
@@ -82,6 +83,8 @@ rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--
 | `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
 | `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
 | `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
+| `--references id\|content` | `id` (default) hashes a column that points at another table as its id; `content` as the content of the row it points at, when that table's key churns (below). Excludes `--across-databases`. `--reference-depth N`: hops to follow, 0 = none (default 3). Without `--catalog` only the rules file's `references:` count |
+| `--catalog` | also read the database catalog: columns the database generates (identity or `nextval()` default) count as churn, and single-column foreign keys count as references for `--references content`. **Off by default**: name rules plus the rules file alone decide, as in 0.2. Recorded in the snapshot; two snapshots must agree on it to be compared |
 | `--registry SPEC` | churn column rules: a file, or a bundled name such as [`zfin`](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) (see `registries`, below; default: none) `[REGISTRY]` |
 | `--across-databases` | see "Comparing two different databases" |
 | `--db`, `--host`, `--user`, `--jdbc-url` | the connection `[DBNAME, PGHOST, PGUSER]` |
@@ -114,11 +117,29 @@ The verdict is information, not a test: the exit status is 0 whatever it finds. 
 `--expect-no-content-change` the exit status is 1 when content was added or lost, or could not be
 determined (for example, snapshots without hashes). Duplicate copies alone do not count.
 
-### `churn-columns`
+### `rules`
 
-`churn-columns [--registry SPEC] [--across-databases] [--schemas ...] [schema.table ...]` prints
-`schema|table|excluded_cols|meaningful_cols` per table: what the real hash leaves out. Use it to
-check the rules before a long snapshot.
+`rules [--registry SPEC] [--across-databases] [--catalog] [--schemas ...] [--format F] [--check] [schema.table ...]`
+shows, for each column, whether the real hash counts it and which rule decided:
+
+```
+public.pheno_term_fast_search
+  ptfs_pk_id                 excluded  name rule: integer id
+  ptfs_term_zdb_id           hashed    reference -> public.term.term_zdb_id; hashed as id (default: hashed)
+  ptfs_created_date          excluded  name rule: date/time
+  ptfs_psg_id                hashed    reference -> public.phenotype_observation_generated.psg_id; hashed as id (rules file: same-db (...))
+```
+
+The layers are the name rules, then, with `--catalog`, the database catalog (identity and `nextval()` columns
+are generated surrogates and are excluded; single-column foreign keys are marked as references), then the
+rules file, each overriding the one before. Without `--catalog` (the default) the catalog layer is absent,
+as in 0.2. `--format registry` prints a YAML rules file that freezes the effective rules (what the catalog
+excluded becomes `exclude`; `same-db`, `key`, `references` and `resolvers` are kept; names are quoted), so
+it gives the same rules with or without `--catalog`; `--format pipe` prints `schema|table|excluded|meaningful`;
+`--check` lists the integer id columns excluded only by their name, the guesses a rules file may need to
+correct (it reads the catalog itself, since it lists what the catalog does not explain).
+Use it to check the rules before a long snapshot. `churn-columns` is the deprecated name of
+`rules --format pipe`.
 
 ### Exit status and output permissions
 
@@ -165,6 +186,71 @@ SHA-256 in `registry.txt`; `compare` prints the line for both sides, and refuses
 `rules.yaml` files so they can be diffed. The SHA is that of the YAML file, so snapshots taken with 0.1.x
 (a TSV file's SHA) are refused against 0.2.0 ones: retake the older side.
 
+## Hashing a reference by the row it points at (`--references=content`)
+
+Some ids are assigned afresh by each load (`ptfs_psg_id`, a ZDB-DBLINK- id). With `--references=content`
+a column that points at another table's key is hashed as the **content** of that row (the parent's real
+hash), not as the id, so the same content with different ids is no change, and a row re-pointed to a
+different parent is. It is right within one database and across databases, and it makes `same-db` and
+`--across-databases` unnecessary for the columns it resolves (the two flags are mutually exclusive).
+
+- **What is a reference:** an entry under `references:` in the rules file, or, with `--catalog`, a
+  single-column foreign key from the catalog (the rules file wins). Without `--catalog` only the rules
+  file's entries count, so a `content` snapshot differs from an `id` one only in the references you declared
+  (ZFIN's `zfin.yaml` declares what it needs). `{via: name}` uses a `resolvers:` entry for ids of any object
+  type: it reads a lookup table (type -> table, key column) at snapshot time. ZFIN's `zfin-object`
+  resolver covers `record_attribution` and `zdb_active_data`.
+- **When it is resolved:** only when the target table's own rules exclude its key (the id is re-created by
+  each load). A stable key stays a plain id. `resolve: always|never` overrides it per reference.
+- **Safeguards:** the target must be unique; recursion stops at `--reference-depth` hops (3 by default;
+  0 follows nothing) and at cycles (the column stays an id, and `references.tsv` and the console say so);
+  a resolved column's signature includes the parent's rules, so changing the parent's rules makes the
+  child "not compared" too; NULL stays NULL; an id with no parent row hashes
+  as `dangling` and is counted, as are ids the resolver cannot place.
+- **Explaining:** `references.tsv` lists each resolved column; the row files carry `<column>__ref_hash`;
+  `comparison.csv` has `changed_via`, and the verdict says when a table changed because a table it
+  references changed. `rules --references content` shows what would be resolved and why.
+- Snapshots taken with different `--references` settings are refused. Cost on ZFIN: see
+  [docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md).
+
+## Natural keys: an updated row, not a loss plus an add
+
+Without a key a row is its content, so "the same link with a changed `dblink_length`" is one row lost and one
+added. Declare a `key:` per table (the columns that say *which* row it is) and it is one **updated** row
+that names the column:
+
+```yaml
+tables:
+  public.db_link:
+    key: [dblink_linked_recid, dblink_acc_num, dblink_fdbcont_zdb_id]
+    exclude: [dblink_zdb_id, dblink_info]
+```
+
+With a key, `compare` classifies each key as unchanged, **updated** (same key, other columns changed: listed in
+`rows/<table>.updated.tsv` with the before and after values, needs `--with-rows` for the values), lost,
+added, or **ambiguous** (a key that is not unique, with several changed rows on a side: reported with all its
+rows in `rows/<table>.ambiguous.tsv`, never guessed). Per key, the rows both sides share are paired off first;
+if one distinct row is left on each side it is an update, even when there were duplicate copies (before
+`{X, X}`, after `{X, Z}` is one update X to Z; the surplus copies are noted). A row with a **NULL in a key
+column** has no key: it is matched by content as without a key, and counted (`null_key_rows`, and a console
+line). At snapshot time a warning says when a declared key is not unique or has NULLs. `comparison.csv`
+gets `key`, `updated`, `ambiguous` and `null_key_rows` columns and the verdict says `~1 updated`. The
+classification streams the sorted key files and sorts its spill files on disk, so memory does not grow with
+the number of changed rows. A reference to a keyed table stands for its key, so a changed link
+does not move every attribution that points at it. A snapshot keeps `hashes/<table>.key.md5` for each keyed
+table (twice the size of the real hash file). Key columns must count towards the real hash; the two snapshots
+must declare the same key. This is the same idea as ZFIN's `CSVDiff` (key, ignore, compared-but-not-matched),
+which the GO load jobs use for curator workbooks; those stay as they are. See
+[docs/design-natural-keys.md](docs/design-natural-keys.md).
+
+## A column added or dropped between the snapshots
+
+That is a change of the data, not of the rules. The table is still compared (its rows show as lost and
+added, as in 0.2), `comparison.csv` has a `schema_note` column (`schema differs: column w only in after`), the
+verdict says `schema differs in N tables: ...` and counts it as a content change for
+`--expect-no-content-change`, even when no hash moved. To compare only the columns both snapshots have, put
+the new column in the table's `exclude:` list and retake both snapshots.
+
 ## Comparing two different databases (`--across-databases`)
 
 Some ids are stable across reruns of one database but are assigned afresh by each independent load.
@@ -206,32 +292,6 @@ Pushing a tag `vX.Y.Z` builds the jar with that version and attaches it to a Git
 (`.github/workflows/ci.yml`). `java -jar db-snapshot-tools.jar --version` prints it.
 
 ## Possible future work
-
-**Hash the referenced row's content instead of the id.** For an integer id that points into another
-regenerated table (today `ptfs_psg_id`), join to the parent row and hash its meaningful content (or
-the parent's real hash) in place of the id: "psg_id 764154069" becomes "the phenotype statement with
-this content". One mode would then be right both within a database and across databases, would catch
-a row re-pointed to a different statement even across stacks, and would make `same-db` and
-`--across-databases` unnecessary. Cost: a lookup per referencing column, the parent's own rules, and
-a decision for ids that point at nothing. Open question: the tool should stay easy to run and
-understand; hashing by reference removes a flag but makes "why does this row differ?" harder to
-explain, because the hash depends on another table. A design is in
-[docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md); the code has one seam for
-it (`ColumnSql`).
-
-**Rules derived from the catalog.** Read identity / `nextval` columns and foreign keys from the PostgreSQL
-catalog at each snapshot instead of guessing from names, keep the registry for what cannot be derived,
-add a `rules` command that shows where each rule came from, and compare table by table when the rules
-differ. See [docs/design-catalog-rules.md](docs/design-catalog-rules.md).
-
-**Natural keys.** Declare a `key:` per table (the columns that say *which* row it is), so that a row
-whose other columns changed is one **update** that names the column (`dblink_length: 1200 -> 1350`),
-not one row lost plus one added. Updated rows would get their own count in `comparison.csv` and a
-`rows/<table>.updated.tsv` with before and after values; a key that is not unique is reported, not
-guessed. Key columns can be references resolved by content, which is what lets `record_attribution`
-be compared against `db_link` without ZFIN's hand-made `CSVMerge` join. ZFIN's `CSVDiff` already does
-this for the GO load jobs' curator workbooks; those stay as they are. See
-[docs/design-natural-keys.md](docs/design-natural-keys.md).
 
 **Run from the dev-stacks orchestrator.** The jar could be the first "z extension", installed and run
 as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names and output directories.
