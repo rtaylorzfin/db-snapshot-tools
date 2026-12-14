@@ -66,13 +66,13 @@ final class RulesFile {
         return r;
     }
 
-    /** Why the two snapshots' rules for this table differ, or null when they do not. */
+    /** Why the two snapshots' rules for this table differ (a column's role, the key), or null. A column on one side only is a schema difference, not this. */
     static String difference(RulesFile before, RulesFile after, String fqn) {
         Map<String, String> b = before.roles.get(fqn);
         Map<String, String> a = after.roles.get(fqn);
-        String bk0 = before.header.getOrDefault("key." + fqn, "");
-        String ak0 = after.header.getOrDefault("key." + fqn, "");
-        if ((b == null || a == null) && bk0.equals(ak0)) {
+        String bk = before.header.getOrDefault("key." + fqn, "");
+        String ak = after.header.getOrDefault("key." + fqn, "");
+        if ((b == null || a == null) && bk.equals(ak)) {
             return null;   // the table is in only one snapshot
         }
         if (b == null) {
@@ -82,27 +82,46 @@ final class RulesFile {
             a = new java.util.LinkedHashMap<>();
         }
         List<String> why = new ArrayList<>();
-        String bk = before.header.getOrDefault("key." + fqn, "");
-        String ak = after.header.getOrDefault("key." + fqn, "");
         if (!bk.equals(ak)) {
             why.add("key is [" + bk + "] in before, [" + ak + "] in after");
         }
         for (Map.Entry<String, String> e : a.entrySet()) {
             String was = b.get(e.getKey());
-            if (was == null) {
-                why.add(e.getKey() + " is only in after");
-            } else if (!was.equals(e.getValue())) {
+            if (was != null && !was.equals(e.getValue())) {
                 why.add(e.getKey() + " is " + was + " in before, " + e.getValue() + " in after");
-            }
-        }
-        for (String c : b.keySet()) {
-            if (!a.containsKey(c)) {
-                why.add(c + " is only in before");
             }
         }
         if (why.isEmpty()) {
             return null;
         }
         return "rules differ: " + String.join("; ", why.size() > 3 ? why.subList(0, 3) : why) + (why.size() > 3 ? "; and " + (why.size() - 3) + " more" : "");
+    }
+
+    /**
+     * "schema differs: column x only in after", or null. A column added or dropped between the snapshots is a
+     * change of the data, not of the rules: the table is still compared (its rows show as lost and added), and
+     * this says why. To compare only the columns both have, exclude the column in the rules file and retake both.
+     */
+    static String schemaDifference(RulesFile before, RulesFile after, String fqn) {
+        Map<String, String> b = before.roles.get(fqn);
+        Map<String, String> a = after.roles.get(fqn);
+        if (b == null || a == null) {
+            return null;
+        }
+        List<String> only = new ArrayList<>();
+        for (String c : a.keySet()) {
+            if (!b.containsKey(c)) {
+                only.add("column " + c + " only in after");
+            }
+        }
+        for (String c : b.keySet()) {
+            if (!a.containsKey(c)) {
+                only.add("column " + c + " only in before");
+            }
+        }
+        if (only.isEmpty()) {
+            return null;
+        }
+        return "schema differs: " + String.join("; ", only.size() > 3 ? only.subList(0, 3) : only) + (only.size() > 3 ? "; and " + (only.size() - 3) + " more" : "");
     }
 }

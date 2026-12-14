@@ -8,240 +8,274 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 
 /**
- * Classification of a table that declares a natural key, from two sorted {@code key_hash TAB real_hash}
- * files. Per key, after exact matches are removed:
+ * Classification of a table that declares a natural key, streamed over two sorted
+ * {@code key_hash TAB real_hash} files (sorted by key hash, then real hash). Per key, after exact matches
+ * (same real hash on both sides) are paired off, what is left on each side is the <i>pool</i>:
  * <ul>
- * <li>one row left on each side: <b>updated</b> (same key, other columns changed);</li>
- * <li>rows on one side only: <b>lost</b> or <b>added</b>;</li>
- * <li>more than one left on a side and some on the other: <b>ambiguous</b>: which row became which is a
- * guess, so the group is reported and not paired;</li>
- * <li>extra copies of a row that exists on both sides: duplicate copies, as without a key.</li>
+ * <li>pools on neither side, or only surplus copies of rows both sides have: <b>duplicate copies</b>;</li>
+ * <li>a pool on one side only: rows <b>lost</b> or <b>added</b>;</li>
+ * <li>both pools non-empty and each made of one distinct row: <b>updated</b> (one pair per row; the surplus
+ * copies are noted as lost/added or as duplicate copies). So before {X, X}, after {X, Z} is one update X to Z:
+ * a copy of X was changed to Z, the other is unchanged;</li>
+ * <li>otherwise (several different rows on a side): <b>ambiguous</b>: which became which is a guess, so the
+ * group is counted and listed, never paired.</li>
  * </ul>
- * Memory is proportional to the changed rows (their real hashes), not to the table.
+ * Rows with a NULL in a key column carry the key hash {@code null:<real_hash>}: they form no key group of
+ * their own and are classified by content, as without a key; they are counted.
+ * <p>
+ * Nothing proportional to the table is held in memory: a key group is merged line by line, and what is kept
+ * for it is bounded by {@link #POOL_CAP}. The rows to show go to spill files (when a spill directory is
+ * given) and are joined with the rows files by {@link KeyedDetail}.
  */
 final class KeyedCompare {
-    /** Updated pairs kept for the detail file; the count is exact beyond it. */
-    static final int DETAIL_CAP = 100_000;
+    /** Distinct pool rows kept per key group for the detail files; beyond it the group is still counted. */
+    static final int POOL_CAP = 10_000;
+    static final String NULL_PREFIX = "null:";
 
-    long unchanged;
     long updated;
     long lost;
     long added;
     long dupRemoved;
     long dupAdded;
     long ambiguousGroups;
-    final Set<String> lostHashes = new HashSet<>();
-    final Set<String> addedHashes = new HashSet<>();
-    final List<String[]> updatedPairs = new ArrayList<>();
-    final Set<String> ambiguousBefore = new HashSet<>();
-    final Set<String> ambiguousAfter = new HashSet<>();
+    long nullKeyBefore;
+    long nullKeyAfter;
+    /** Rows of groups too big to list (their counts are still exact). */
+    long detailOmitted;
 
-    static KeyedCompare run(Reader before, Reader after) throws IOException {
-        KeyedCompare r = new KeyedCompare();
-        try (BufferedReader b = new BufferedReader(before); BufferedReader a = new BufferedReader(after)) {
-            String lb = b.readLine();
-            String la = a.readLine();
-            while (lb != null || la != null) {
-                String kb = lb == null ? null : lb.substring(0, lb.indexOf('\t'));
-                String ka = la == null ? null : la.substring(0, la.indexOf('\t'));
-                int c = kb == null ? 1 : ka == null ? -1 : kb.compareTo(ka);
-                Map<String, int[]> nb = new HashMap<>();
-                Map<String, int[]> na = new HashMap<>();
-                if (c <= 0) {
-                    while (lb != null && lb.startsWith(kb + "\t")) {
-                        nb.computeIfAbsent(lb.substring(kb.length() + 1), k -> new int[1])[0]++;
-                        lb = b.readLine();
-                    }
-                }
-                if (c >= 0) {
-                    while (la != null && la.startsWith(ka + "\t")) {
-                        na.computeIfAbsent(la.substring(ka.length() + 1), k -> new int[1])[0]++;
-                        la = a.readLine();
-                    }
-                }
-                r.group(nb, na);
-            }
-        }
-        return r;
+    final Path spillDir;
+    private BufferedWriter lostOut;
+    private BufferedWriter addedOut;
+    private BufferedWriter pairsOut;
+    private BufferedWriter ambBeforeOut;
+    private BufferedWriter ambAfterOut;
+
+    KeyedCompare(Path spillDir) {
+        this.spillDir = spillDir;
     }
 
-    private void group(Map<String, int[]> nb, Map<String, int[]> na) {
-        List<String> leftB = new ArrayList<>();
-        List<String> leftA = new ArrayList<>();
-        Set<String> all = new HashSet<>(nb.keySet());
-        all.addAll(na.keySet());
-        for (String h : all) {
-            int cb = nb.containsKey(h) ? nb.get(h)[0] : 0;
-            int ca = na.containsKey(h) ? na.get(h)[0] : 0;
-            int m = Math.min(cb, ca);
-            unchanged += m;
-            if (cb > ca) {
-                if (ca > 0) {
-                    dupRemoved += cb - ca;
-                } else {
-                    for (int i = 0; i < cb; i++) {
-                        leftB.add(h);
-                    }
-                }
-            } else if (ca > cb) {
-                if (cb > 0) {
-                    dupAdded += ca - cb;
-                } else {
-                    for (int i = 0; i < ca; i++) {
-                        leftA.add(h);
-                    }
-                }
+    /** One line of a key file: {@code key_hash TAB real_hash}. */
+    private static final class Cursor {
+        final BufferedReader reader;
+        String kh;
+        String rh;
+
+        Cursor(BufferedReader reader) throws IOException {
+            this.reader = reader;
+            advance();
+        }
+
+        void advance() throws IOException {
+            String l = reader.readLine();
+            if (l == null) {
+                kh = null;
+                rh = null;
+                return;
+            }
+            int tab = l.indexOf('\t');
+            kh = tab < 0 ? l : l.substring(0, tab);
+            rh = tab < 0 ? "" : l.substring(tab + 1);
+        }
+    }
+
+    /** What is left of a key group on one side after exact matches, in aggregate (with a bounded list of rows). */
+    private static final class Pool {
+        long size;
+        long truetoo;                  // rows whose hash is absent from the other side
+        long distinct;
+        String firstHash;
+        boolean firstTrue;
+        final List<String[]> entries = new ArrayList<>();   // {hash, count, "t"|"s"}
+        boolean truncated;
+
+        void add(String hash, long count, boolean isTrue) {
+            size += count;
+            if (isTrue) {
+                truetoo += count;
+            }
+            if (distinct == 0) {
+                firstHash = hash;
+                firstTrue = isTrue;
+            }
+            distinct++;
+            if (entries.size() < POOL_CAP) {
+                entries.add(new String[]{hash, String.valueOf(count), isTrue ? "t" : "s"});
+            } else {
+                truncated = true;
             }
         }
-        if (leftB.isEmpty() && leftA.isEmpty()) {
+    }
+
+    static KeyedCompare run(Reader before, Reader after, Path spillDir) throws IOException {
+        KeyedCompare k = new KeyedCompare(spillDir);
+        try (BufferedReader bb = new BufferedReader(before); BufferedReader ba = new BufferedReader(after)) {
+            k.merge(new Cursor(bb), new Cursor(ba));
+        } finally {
+            k.closeSpill();
+        }
+        return k;
+    }
+
+    private void merge(Cursor cb, Cursor ca) throws IOException {
+        while (cb.kh != null || ca.kh != null) {
+            int c = cb.kh == null ? 1 : ca.kh == null ? -1 : cb.kh.compareTo(ca.kh);
+            String key = c <= 0 ? cb.kh : ca.kh;
+            boolean nullKey = key.startsWith(NULL_PREFIX);
+            Pool pb = new Pool();
+            Pool pa = new Pool();
+            // merge the two sides' rows of this key by real hash, one distinct hash at a time
+            while ((cb.kh != null && cb.kh.equals(key)) || (ca.kh != null && ca.kh.equals(key))) {
+                boolean hasB = cb.kh != null && cb.kh.equals(key);
+                boolean hasA = ca.kh != null && ca.kh.equals(key);
+                int d = !hasB ? 1 : !hasA ? -1 : cb.rh.compareTo(ca.rh);
+                String hash = d <= 0 ? cb.rh : ca.rh;
+                long nb = 0;
+                long na = 0;
+                if (d <= 0) {
+                    while (cb.kh != null && cb.kh.equals(key) && cb.rh.equals(hash)) {
+                        nb++;
+                        cb.advance();
+                    }
+                }
+                if (d >= 0) {
+                    while (ca.kh != null && ca.kh.equals(key) && ca.rh.equals(hash)) {
+                        na++;
+                        ca.advance();
+                    }
+                }
+                if (nullKey) {
+                    nullKeyBefore += nb;
+                    nullKeyAfter += na;
+                }
+                if (nb > na) {
+                    pb.add(hash, nb - na, na == 0);
+                } else if (na > nb) {
+                    pa.add(hash, na - nb, nb == 0);
+                }
+            }
+            decide(pb, pa);
+        }
+    }
+
+    private void decide(Pool pb, Pool pa) throws IOException {
+        if (pb.size == 0 && pa.size == 0) {
             return;
         }
-        if (leftA.isEmpty()) {
-            lost += leftB.size();
-            lostHashes.addAll(leftB);
-        } else if (leftB.isEmpty()) {
-            added += leftA.size();
-            addedHashes.addAll(leftA);
-        } else if (leftB.size() == 1 && leftA.size() == 1) {
-            updated++;
-            if (updatedPairs.size() < DETAIL_CAP) {
-                updatedPairs.add(new String[]{leftB.get(0), leftA.get(0)});
+        if (pb.truetoo == 0 && pa.truetoo == 0) {          // only extra copies of rows both sides have
+            dupRemoved += pb.size;
+            dupAdded += pa.size;
+            return;
+        }
+        if (pa.size == 0) {
+            lost += pb.truetoo;
+            dupRemoved += pb.size - pb.truetoo;
+            spillPool(pb, true, "lost");
+        } else if (pb.size == 0) {
+            added += pa.truetoo;
+            dupAdded += pa.size - pa.truetoo;
+            spillPool(pa, true, "added");
+        } else if (pb.distinct == 1 && pa.distinct == 1) {
+            long n = Math.min(pb.size, pa.size);
+            updated += n;
+            long extraB = pb.size - n;
+            long extraA = pa.size - n;
+            if (pb.firstTrue) {
+                lost += extraB;
+            } else {
+                dupRemoved += extraB;
             }
+            if (pa.firstTrue) {
+                added += extraA;
+            } else {
+                dupAdded += extraA;
+            }
+            spillPair(pb.firstHash, pa.firstHash, n, pb.truncated || pa.truncated);
         } else {
             ambiguousGroups++;
-            ambiguousBefore.addAll(leftB);
-            ambiguousAfter.addAll(leftA);
+            spillPool(pb, false, "ambB");
+            spillPool(pa, false, "ambA");
         }
     }
 
-    /** Streams a rows file and returns its header and the first line of each wanted real hash. */
-    static String readRows(Path rowsFile, Set<String> wanted, Map<String, String> into) throws IOException {
-        String header = null;
-        if (!Files.isRegularFile(rowsFile) || wanted.isEmpty()) {
-            if (Files.isRegularFile(rowsFile)) {
-                try (BufferedReader r = Files.newBufferedReader(rowsFile, StandardCharsets.ISO_8859_1)) {
-                    header = r.readLine();
-                }
-            }
-            return header;
-        }
-        try (BufferedReader r = Files.newBufferedReader(rowsFile, StandardCharsets.ISO_8859_1)) {
-            header = r.readLine();
-            int left = wanted.size();
-            String line;
-            while ((line = r.readLine()) != null && left > 0) {
-                int tab = line.indexOf('\t');
-                String h = tab < 0 ? line : line.substring(0, tab);
-                if (wanted.contains(h) && !into.containsKey(h)) {
-                    into.put(h, line);
-                    left--;
-                }
-            }
-        }
-        return header;
+    private BufferedWriter writer(String name) throws IOException {
+        return Files.newBufferedWriter(spillDir.resolve(name), StandardCharsets.ISO_8859_1);
     }
 
-    /** Writes the rows whose real hash is in {@code hashes}, header first (all copies, as in the rows file). */
-    static void selectRows(Path rowsFile, Set<String> hashes, Path out, String prefix, boolean writeHeader) throws IOException {
-        if (!Files.isRegularFile(rowsFile)) {
+    private void spillPool(Pool p, boolean onlyTrue, String which) throws IOException {
+        if (spillDir == null) {
             return;
         }
-        try (BufferedReader r = Files.newBufferedReader(rowsFile, StandardCharsets.ISO_8859_1);
-             BufferedWriter w = Files.newBufferedWriter(out, StandardCharsets.ISO_8859_1,
-                     prefix == null || writeHeader ? new java.nio.file.OpenOption[0] : new java.nio.file.OpenOption[]{java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND})) {
-            String header = r.readLine();
-            if (writeHeader) {
-                w.write((prefix == null ? "" : "side\t") + (header == null ? "" : header) + "\n");
-            }
-            String line;
-            while ((line = r.readLine()) != null) {
-                int tab = line.indexOf('\t');
-                if (hashes.contains(tab < 0 ? line : line.substring(0, tab))) {
-                    w.write((prefix == null ? "" : prefix + "\t") + line + "\n");
-                }
-            }
-        }
-    }
-
-    /**
-     * {@code updated.tsv}: one line per changed column of each updated row: the key columns, the column,
-     * its value before and after. Columns the rules leave out are not compared; a resolved reference is
-     * compared by what it resolved to ({@code <column>__ref_hash}), not by its raw id.
-     */
-    void writeUpdated(Path beforeRows, Path afterRows, List<String> keyCols, Set<String> excluded, Path out) throws IOException {
-        Set<String> wb = new HashSet<>();
-        Set<String> wa = new HashSet<>();
-        for (String[] p : updatedPairs) {
-            wb.add(p[0]);
-            wa.add(p[1]);
-        }
-        Map<String, String> rb = new HashMap<>();
-        Map<String, String> ra = new HashMap<>();
-        String hb = readRows(beforeRows, wb, rb);
-        String ha = readRows(afterRows, wa, ra);
-        if (hb == null || ha == null) {
+        if (p.truncated) {
+            detailOmitted += p.size;
             return;
         }
-        String[] cols = hb.split("\t", -1);
-        String[] colsA = ha.split("\t", -1);
-        Map<String, Integer> idxB = index(cols);
-        Map<String, Integer> idxA = index(colsA);
-        try (BufferedWriter w = Files.newBufferedWriter(out, StandardCharsets.ISO_8859_1)) {
-            StringBuilder head = new StringBuilder();
-            for (String k : keyCols) {
-                head.append(k).append('\t');
+        for (String[] e : p.entries) {
+            if (onlyTrue && !e[2].equals("t")) {
+                continue;
             }
-            w.write(head + "column\tbefore\tafter\n");
-            if (updated > updatedPairs.size()) {
-                w.write("# truncated: the first " + updatedPairs.size() + " of " + updated + " updated rows\n");
+            BufferedWriter w;
+            switch (which) {
+                case "lost":
+                    w = lostOut == null ? (lostOut = writer("lost.txt")) : lostOut;
+                    break;
+                case "added":
+                    w = addedOut == null ? (addedOut = writer("added.txt")) : addedOut;
+                    break;
+                case "ambB":
+                    w = ambBeforeOut == null ? (ambBeforeOut = writer("amb-before.txt")) : ambBeforeOut;
+                    break;
+                default:
+                    w = ambAfterOut == null ? (ambAfterOut = writer("amb-after.txt")) : ambAfterOut;
             }
-            for (String[] p : updatedPairs) {
-                String lineB = rb.get(p[0]);
-                String lineA = ra.get(p[1]);
-                if (lineB == null || lineA == null) {
-                    continue;
-                }
-                String[] fb = lineB.split("\t", -1);
-                String[] fa = lineA.split("\t", -1);
-                StringBuilder key = new StringBuilder();
-                for (String k : keyCols) {
-                    Integer i = idxB.get(k);
-                    key.append(i == null || i >= fb.length ? "" : fb[i]).append('\t');
-                }
-                for (int i = 1; i < cols.length; i++) {
-                    String c = cols[i];
-                    if (c.endsWith("__ref_hash") || excluded.contains(c)) {
-                        continue;
-                    }
-                    Integer j = idxA.get(c);
-                    if (j == null || j >= fa.length || i >= fb.length) {
-                        continue;
-                    }
-                    Integer rbIdx = idxB.get(c + "__ref_hash");
-                    Integer raIdx = idxA.get(c + "__ref_hash");
-                    boolean differs = rbIdx != null && raIdx != null
-                            ? !fb[rbIdx].equals(fa[raIdx])
-                            : !fb[i].equals(fa[j]);
-                    if (differs) {
-                        w.write(key + c + "\t" + fb[i] + "\t" + fa[j] + "\n");
-                    }
-                }
+            long n = Long.parseLong(e[1]);
+            for (long i = 0; i < n; i++) {
+                w.write(e[0]);
+                w.write('\n');
             }
         }
     }
 
-    private static Map<String, Integer> index(String[] cols) {
-        Map<String, Integer> m = new HashMap<>();
-        for (int i = 0; i < cols.length; i++) {
-            m.put(cols[i], i);
+    private void spillPair(String hb, String ha, long n, boolean truncated) throws IOException {
+        if (spillDir == null) {
+            return;
         }
-        return m;
+        if (truncated) {
+            detailOmitted += n;
+            return;
+        }
+        if (pairsOut == null) {
+            pairsOut = writer("pairs.txt");
+        }
+        for (long i = 0; i < n; i++) {
+            pairsOut.write(hb + "\t" + ha + "\n");
+        }
+    }
+
+    private void closeSpill() throws IOException {
+        for (BufferedWriter w : new BufferedWriter[]{lostOut, addedOut, pairsOut, ambBeforeOut, ambAfterOut}) {
+            if (w != null) {
+                w.close();
+            }
+        }
+    }
+
+    boolean has(String spillFile) {
+        return spillDir != null && Files.isRegularFile(spillDir.resolve(spillFile));
+    }
+
+    /** Removes the spill directory. */
+    void cleanup() throws IOException {
+        if (spillDir == null || !Files.isDirectory(spillDir)) {
+            return;
+        }
+        try (java.util.stream.Stream<Path> s = Files.list(spillDir)) {
+            for (Path p : (Iterable<Path>) s::iterator) {
+                Files.deleteIfExists(p);
+            }
+        }
+        Files.deleteIfExists(spillDir);
     }
 }

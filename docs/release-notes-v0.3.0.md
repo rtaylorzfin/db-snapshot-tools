@@ -6,9 +6,11 @@ Phase 1: rules derived from the catalog.
   file), foreign keys marked. `--format registry` exports the effective rules as YAML, `--check` lists the
   integer id columns that only the name rules exclude. `churn-columns` is a deprecated alias of
   `rules --format pipe`.
-- **Catalog layer:** identity columns and `nextval()` defaults are generated surrogates and are excluded.
-  On ZFIN this changes nothing (all 566 tables have the same excluded columns with and without it); for a
-  database that names its keys otherwise it excludes them. `--no-catalog` gives the 0.2.0 result.
+- **Catalog layer, opt-in (`--catalog`):** identity columns and `nextval()` defaults are generated surrogates
+  and are excluded, and single-column foreign keys count as references. Off by default, so default flags give
+  0.2's results on any database; on ZFIN it changes nothing either way (all 566 tables have the same excluded
+  columns). `rules --check` turns it on itself. `--references content` without `--catalog` counts only
+  declared `references:`; `zfin.yaml` now declares `ptfs_psg_id`.
 - **`rules.tsv`** in every snapshot: the role and source of every column; `registry.txt` records
   `catalog=on|off`.
 - **Table-by-table comparison:** a registry difference no longer refuses a comparison when both snapshots
@@ -30,6 +32,10 @@ Phase 2: reference-by-content.
   foreign keys exist).
 - **Explaining:** `references.tsv`, `<column>__ref_hash` in row files, `changed_via` in `comparison.csv` and
   `[may follow from changed rows it references: ...]` in the verdict. `rules --references content`.
+- `--reference-depth N` is N hops (0 = none), negatives are refused. A parent's CTE is shared only between
+  identical paths, so column order cannot change a hash; a resolved column's signature includes the parent's
+  rules. The resolver works on integer columns, its pattern is checked by PostgreSQL, and `rules --format
+  registry` exports everything (same-db, key, references, resolvers) with quoted names.
 - Snapshots taken in different `--references` modes are refused. The bundled `zfin.yaml` changed (new SHA);
   hashes in id mode are identical to v0.2.0 (identity-checked).
 
@@ -46,3 +52,18 @@ Phase 3: natural keys.
   (identity-checked, including `db_link`); a snapshot has the extra key file for those two tables.
 - Acceptance test reproducing CSVDiff's db_link + record_attribution case (lost attribution, re-numbered link
   unchanged, length change reported as updated).
+
+After review (018):
+
+- **Content mode bug fixed:** a row whose own columns are unchanged but whose referenced row changed is now a
+  change (it was reported unchanged, because only the raw row hash was looked at); the real hash files are used
+  whenever both snapshots have them.
+- **A column added or dropped is a schema difference, not a rules difference:** the table is still compared and
+  the note `schema differs: column x only in after` appears (`schema_note` column, verdict clause, exit 1 under
+  `--expect-no-content-change`). To compare the common columns, exclude the new column and retake both.
+- **Natural keys:** rows with a NULL in a key column are matched by content and counted (`null_key_rows`);
+  duplicate copies no longer hide an update (before `{X,X}`, after `{X,Z}` is one update); a declared key that
+  is not unique or has NULLs is warned about at snapshot time. The keyed classification streams the sorted key
+  files and sorts its spill files on disk, so memory does not grow with the changes (see the 018 report for the
+  5M-row measurement). `added`/`removed` row files of a keyed table no longer carry the `real_hash` column
+  (as for tables without a key).

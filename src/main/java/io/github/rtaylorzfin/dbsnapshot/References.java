@@ -414,27 +414,32 @@ final class References {
         } finally {
             chain.pop();
         }
-        String hash;
+        String real;
+        if (!pp.resolved() && pp.contributing.size() == parent.columns.size()) {
+            real = "md5(p::text)";
+        } else {
+            StringBuilder row = new StringBuilder("md5(ROW(");
+            for (int i = 0; i < pp.contributing.size(); i++) {
+                row.append(i > 0 ? "," : "").append(pp.expr.get(pp.contributing.get(i)));
+            }
+            real = row.append(")::text)").toString();
+        }
+        String hash = real;
         if (!parent.key.isEmpty()) {
             // the parent declares a natural key: a reference stands for the key, so a changed non-key column
-            // of the parent is an update of that row and not a different thing for every row that points at it
+            // of the parent is an update of that row and not a different thing for every row that points at it.
+            // A parent row with a NULL in a key column has no key: it stands for its content (as in key.md5).
             StringBuilder row = new StringBuilder("md5(ROW(");
+            StringBuilder anyNull = new StringBuilder();
             for (int i = 0; i < parent.key.size(); i++) {
                 String e = pp.expr.get(parent.key.get(i));
                 if (e == null) {
                     throw new UsageException(parent.fqn() + " key column " + parent.key.get(i) + " does not count towards the real hash, so it cannot identify a row");
                 }
                 row.append(i > 0 ? "," : "").append(e);
+                anyNull.append(i > 0 ? " OR " : "").append('(').append(e).append(") IS NULL");
             }
-            hash = row.append(")::text)").toString();
-        } else if (!pp.resolved() && pp.contributing.size() == parent.columns.size()) {
-            hash = "md5(p::text)";
-        } else {
-            StringBuilder row = new StringBuilder("md5(ROW(");
-            for (int i = 0; i < pp.contributing.size(); i++) {
-                row.append(i > 0 ? "," : "").append(pp.expr.get(pp.contributing.get(i)));
-            }
-            hash = row.append(")::text)").toString();
+            hash = "CASE WHEN " + anyNull + " THEN 'null:' || " + real + " ELSE " + row.append(")::text)") + " END";
         }
         t.sig = signature(parent, pp);
         ctx.sigs.put(memo, t.sig);

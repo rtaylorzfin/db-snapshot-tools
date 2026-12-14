@@ -1,6 +1,6 @@
 # Design: rules derived from the catalog, at snapshot time
 
-Status: **built in 0.3.0** (the `rules` command, `--no-catalog`, `rules.tsv`, table-by-table comparison). Decisions made while building are in "As built" at the end. A companion to
+Status: **built in 0.3.0** (the `rules` command, `--catalog` (opt-in; the design said opt-out as `--no-catalog`), `rules.tsv`, table-by-table comparison). Decisions made while building are in "As built" at the end. A companion to
 [design-hash-referenced-row.md](design-hash-referenced-row.md), which it builds on (references,
 `--references=content`). Facts are from ZFIN's database on a dev stack.
 
@@ -76,7 +76,10 @@ public.pheno_term_fast_search
 - **`churn-columns` stays as an alias for one release**: `churn-columns` = `rules --format pipe`, the
   current `schema|table|excluded|meaningful` output, with a deprecation line on stderr; then it goes.
 
-## 3. `--no-catalog`
+## 3. `--no-catalog` (as built: reversed, the catalog layer is opt-in `--catalog`)
+
+*Built the other way round: the developer decided that the catalog layer is opt-in, so defaults give 0.2's
+results everywhere. Read "off" below as the default and "on" as `--catalog`.*
 
 Turns layer 2 off: name rules plus the registry only, exactly today's behaviour. Uses: comparing with
 snapshots taken before the catalog layer existed (the rules are then comparable, section 5);
@@ -169,14 +172,21 @@ foreign key changes the rules of one table, not of 566.
   `name rule: date/time | integer id | sole integer primary key`, `catalog: identity column | default
   nextval()`, `rules file: exclude | include | same-db (...)` or `default: hashed`. A generated column that a
   name rule already excludes keeps the name rule's source, so ZFIN's 241 `nextval` columns read as before.
-- **Identity on ZFIN, proved:** `rules --format pipe` over all 566 tables is identical with the catalog on and
-  off, so in ZFIN the catalog changes no excluded set and no hash. It matters for databases whose generated
-  keys are named otherwise (`serial_no`); there it excludes them, and `--no-catalog` gives the 0.2.0 result.
+- **Opt-in:** the catalog layer is applied only with `--catalog` (decision after review: with it on by default a
+  generated column the name rules miss, e.g. `CREATE TABLE t (seq serial, pk bigserial, txt text, PRIMARY KEY (pk, txt))`,
+  would be excluded with default flags, which breaks "defaults do not change results" outside ZFIN).
+  `rules --check` turns it on itself. `--references content` without `--catalog` counts only declared
+  `references:` / `resolvers:` (foreign keys are ignored), so a content snapshot differs from an id one only
+  in the references you declared; `zfin.yaml` declares `ptfs_psg_id` for this reason.
+- **Identity on ZFIN, proved:** `rules --format pipe` over all 566 tables is identical with and without the
+  catalog, so in ZFIN the catalog changes no excluded set and no hash. It matters for databases whose generated
+  keys are named otherwise (`serial_no`); there `--catalog` excludes them.
 - **Foreign keys** (single-column) mark a column as a reference and are listed by `rules`; in `--references=id`
   mode (the only mode so far) they change nothing. Composite foreign keys are not read yet.
 - **`rules`:** `--format table|registry|pipe`, `--check`. `--format registry` writes YAML with `exclude`
-  entries for columns excluded though the name rules would hash them and `include` entries for the
-  reverse; loaded with `--no-catalog` it reproduces the effective rules. `--check` lists the integer
+  entries for columns excluded though the name rules would hash them (the catalog's too) and `include` entries
+  for the reverse, plus `same-db`, `key`, `references` and `resolvers`, with names quoted; loaded, with or
+  without `--catalog`, it reproduces the effective rules (round-trip tested). `--check` lists the integer
   `*_id` columns excluded only by name (90 on this stack, the design said 88; the count moves with the data).
   `churn-columns` forwards to `rules --format pipe` and prints a deprecation line on stderr.
 - **`rules.tsv`** (header: `catalog`, `registry`, `registry_sha256`, `mode`; then `table column role source

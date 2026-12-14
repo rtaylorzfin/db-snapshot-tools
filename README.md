@@ -83,8 +83,8 @@ rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--
 | `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
 | `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
 | `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
-| `--references id\|content` | `id` (default) hashes a column that points at another table as its id; `content` as the content of the row it points at, when that table's key churns (below). Excludes `--across-databases`. `--reference-depth N` (default 3) |
-| `--no-catalog` | do not read generated (identity / nextval) columns from the catalog; only the name rules and the rules file decide (the 0.2.0 behaviour) |
+| `--references id\|content` | `id` (default) hashes a column that points at another table as its id; `content` as the content of the row it points at, when that table's key churns (below). Excludes `--across-databases`. `--reference-depth N`: hops to follow, 0 = none (default 3). Without `--catalog` only the rules file's `references:` count |
+| `--catalog` | also read the database catalog: columns the database generates (identity or `nextval()` default) count as churn, and single-column foreign keys count as references for `--references content`. **Off by default**: name rules plus the rules file alone decide, as in 0.2. Recorded in the snapshot; two snapshots must agree on it to be compared |
 | `--registry SPEC` | churn column rules: a file, or a bundled name such as [`zfin`](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) (see `registries`, below; default: none) `[REGISTRY]` |
 | `--across-databases` | see "Comparing two different databases" |
 | `--db`, `--host`, `--user`, `--jdbc-url` | the connection `[DBNAME, PGHOST, PGUSER]` |
@@ -119,7 +119,7 @@ determined (for example, snapshots without hashes). Duplicate copies alone do no
 
 ### `rules`
 
-`rules [--registry SPEC] [--across-databases] [--no-catalog] [--schemas ...] [--format F] [--check] [schema.table ...]`
+`rules [--registry SPEC] [--across-databases] [--catalog] [--schemas ...] [--format F] [--check] [schema.table ...]`
 shows, for each column, whether the real hash counts it and which rule decided:
 
 ```
@@ -130,11 +130,14 @@ public.pheno_term_fast_search
   ptfs_psg_id                hashed    reference -> public.phenotype_observation_generated.psg_id; hashed as id (rules file: same-db (...))
 ```
 
-The layers are the name rules, then the database catalog (identity and `nextval()` columns are generated
-surrogates and are excluded; single-column foreign keys are marked as references), then the rules file,
-each overriding the one before. `--format registry` prints a YAML rules file that freezes the effective
-rules (use it with `--no-catalog`); `--format pipe` prints `schema|table|excluded|meaningful`; `--check`
-lists the integer id columns excluded only by their name, the guesses a rules file may need to correct.
+The layers are the name rules, then, with `--catalog`, the database catalog (identity and `nextval()` columns
+are generated surrogates and are excluded; single-column foreign keys are marked as references), then the
+rules file, each overriding the one before. Without `--catalog` (the default) the catalog layer is absent,
+as in 0.2. `--format registry` prints a YAML rules file that freezes the effective rules (what the catalog
+excluded becomes `exclude`; `same-db`, `key`, `references` and `resolvers` are kept; names are quoted), so
+it gives the same rules with or without `--catalog`; `--format pipe` prints `schema|table|excluded|meaningful`;
+`--check` lists the integer id columns excluded only by their name, the guesses a rules file may need to
+correct (it reads the catalog itself, since it lists what the catalog does not explain).
 Use it to check the rules before a long snapshot. `churn-columns` is the deprecated name of
 `rules --format pipe`.
 
@@ -191,14 +194,18 @@ hash), not as the id, so the same content with different ids is no change, and a
 different parent is. It is right within one database and across databases, and it makes `same-db` and
 `--across-databases` unnecessary for the columns it resolves (the two flags are mutually exclusive).
 
-- **What is a reference:** an entry under `references:` in the rules file, or a single-column foreign key
-  from the catalog (the rules file wins). `{via: name}` uses a `resolvers:` entry for ids of any object
+- **What is a reference:** an entry under `references:` in the rules file, or, with `--catalog`, a
+  single-column foreign key from the catalog (the rules file wins). Without `--catalog` only the rules
+  file's entries count, so a `content` snapshot differs from an `id` one only in the references you declared
+  (ZFIN's `zfin.yaml` declares what it needs). `{via: name}` uses a `resolvers:` entry for ids of any object
   type: it reads a lookup table (type -> table, key column) at snapshot time. ZFIN's `zfin-object`
   resolver covers `record_attribution` and `zdb_active_data`.
 - **When it is resolved:** only when the target table's own rules exclude its key (the id is re-created by
   each load). A stable key stays a plain id. `resolve: always|never` overrides it per reference.
-- **Safeguards:** the target must be unique; recursion stops at a depth limit and at cycles (the column
-  stays an id, and `references.tsv` and the console say so); NULL stays NULL; an id with no parent row hashes
+- **Safeguards:** the target must be unique; recursion stops at `--reference-depth` hops (3 by default;
+  0 follows nothing) and at cycles (the column stays an id, and `references.tsv` and the console say so);
+  a resolved column's signature includes the parent's rules, so changing the parent's rules makes the
+  child "not compared" too; NULL stays NULL; an id with no parent row hashes
   as `dangling` and is counted, as are ids the resolver cannot place.
 - **Explaining:** `references.tsv` lists each resolved column; the row files carry `<column>__ref_hash`;
   `comparison.csv` has `changed_via`, and the verdict says when a table changed because a table it
@@ -222,13 +229,27 @@ tables:
 With a key, `compare` classifies each key as unchanged, **updated** (same key, other columns changed: listed in
 `rows/<table>.updated.tsv` with the before and after values, needs `--with-rows` for the values), lost,
 added, or **ambiguous** (a key that is not unique, with several changed rows on a side: reported with all its
-rows in `rows/<table>.ambiguous.tsv`, never guessed). `comparison.csv` gets `key`, `updated` and `ambiguous`
-columns and the verdict says `~1 updated`. A reference to a keyed table stands for its key, so a changed link
+rows in `rows/<table>.ambiguous.tsv`, never guessed). Per key, the rows both sides share are paired off first;
+if one distinct row is left on each side it is an update, even when there were duplicate copies (before
+`{X, X}`, after `{X, Z}` is one update X to Z; the surplus copies are noted). A row with a **NULL in a key
+column** has no key: it is matched by content as without a key, and counted (`null_key_rows`, and a console
+line). At snapshot time a warning says when a declared key is not unique or has NULLs. `comparison.csv`
+gets `key`, `updated`, `ambiguous` and `null_key_rows` columns and the verdict says `~1 updated`. The
+classification streams the sorted key files and sorts its spill files on disk, so memory does not grow with
+the number of changed rows. A reference to a keyed table stands for its key, so a changed link
 does not move every attribution that points at it. A snapshot keeps `hashes/<table>.key.md5` for each keyed
 table (twice the size of the real hash file). Key columns must count towards the real hash; the two snapshots
 must declare the same key. This is the same idea as ZFIN's `CSVDiff` (key, ignore, compared-but-not-matched),
 which the GO load jobs use for curator workbooks; those stay as they are. See
 [docs/design-natural-keys.md](docs/design-natural-keys.md).
+
+## A column added or dropped between the snapshots
+
+That is a change of the data, not of the rules. The table is still compared (its rows show as lost and
+added, as in 0.2), `comparison.csv` has a `schema_note` column (`schema differs: column w only in after`), the
+verdict says `schema differs in N tables: ...` and counts it as a content change for
+`--expect-no-content-change`, even when no hash moved. To compare only the columns both snapshots have, put
+the new column in the table's `exclude:` list and retake both snapshots.
 
 ## Comparing two different databases (`--across-databases`)
 

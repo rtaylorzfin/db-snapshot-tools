@@ -235,10 +235,10 @@ reference for writing ZFIN's `key:` entries.
   (rules differ: key is [a] in before, [a,b] in after)". Per key, after exact matches: one row each side is
   **updated**; one side only is **lost** / **added**; several on a side and some on the other is
   **ambiguous** (counted per key group, not paired); extra copies of a row that exists on both sides are
-  duplicate copies as before. Memory is proportional to the changed rows of keyed tables (their real hashes).
+  duplicate copies as before. (Memory: see "After review" below; it no longer grows with the changes.)
 - **Output:** `comparison.csv` ends `..., changed_via, key, updated, ambiguous`; `rows/<t>.updated.tsv`
   (`key columns, column, before, after`, one line per changed column; columns the rules leave out are not
-  compared, a resolved reference is compared by what it resolved to; capped at 100,000 updated rows with a
+  compared, a resolved reference is compared by what it resolved to; (the 100,000-row cap was removed after review) with a
   `# truncated` line, the count stays exact); `rows/<t>.ambiguous.tsv` (`side` + the rows of the groups);
   `added.tsv` / `removed.tsv` hold only keys on one side. The console prints a `keyed <t> [key]: ~U updated,
   G ambiguous key(s)` line. The verdict is `content changed in N tables: t (+a added, -l lost, ~u updated,
@@ -250,3 +250,27 @@ reference for writing ZFIN's `key:` entries.
   length change is one updated row `len  30  33`. Verdict: `dbl (~1 updated), ra (-1 lost)`.
 - **ZFIN's `zfin.yaml`** declares keys for `db_link` and `record_attribution` (the latter unique on this
   stack: 0 duplicate groups). Other tables: none, since I found no other obvious natural key.
+
+## After review (018)
+
+An independent review of 0.3.0 found four problems with the keyed classification; all are fixed:
+
+- **NULL keys.** Every row with a NULL in a key column hashed to `md5('()')`, so unrelated rows paired as
+  "updated" or piled into one giant group. Such rows now have the key hash `null:<real hash>`: they form no key
+  group, are matched by content as without a key, and are counted (`null_key_rows`, a console line). A snapshot
+  warns when a declared key has NULLs or is not unique (counted while the key file is written, no extra query;
+  recorded as `# keystats.<table>=...` in `rules.tsv`). A reference to a keyed table follows the same rule.
+- **Duplicates and updates.** Per key, exact matches are paired off, then what is left on each side is the
+  *pool*. One distinct row in each pool is an update, even when copies are involved: before `{X, X}`, after
+  `{X, Z}` is one update X to Z (a copy of X became Z, the other is unchanged), because the key says it is the
+  same thing and nothing else could be meant. Surplus copies beyond the pair are noted: lost or added when that
+  row is absent from the other side, duplicate copies when it is present. Several different rows in a pool are
+  ambiguous, as before. Only surplus copies of rows both sides have, with nothing else left, are duplicate
+  copies (as without a key).
+- **Memory.** The sets of changed hashes are gone. A key group is merged line by line from the two sorted key
+  files; the rows to list go to spill files, which are sorted on disk (runs of 400,000 lines, merged) and joined
+  with the sorted rows files by streaming. What stays in memory is one key group's pool, capped at 10,000
+  distinct rows (a bigger group is still counted exactly; its rows are not listed, and that is said). The spill
+  directory is removed table by table.
+- **Row files.** `removed`/`added` of a keyed table no longer carry the `real_hash` column, like those of a table
+  without a key; `ambiguous` has a `side` column first.

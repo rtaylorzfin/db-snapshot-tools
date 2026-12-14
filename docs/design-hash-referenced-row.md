@@ -314,3 +314,17 @@ another table. Section 5 is the answer to that, and should be built with the fea
 - **`record_attribution` unmatched:** 49,803 ids do not match the resolver's pattern or name a type that
   `zdb_object_type` does not know; they hash as themselves and are counted (0 dangling).
 - **Not done:** composite references; resolving through a view; `changed_via` per row.
+
+## After review (018)
+
+- `--reference-depth N` is **N hops** (0 follows nothing; negatives are refused). It was off by one: 3 followed 4.
+- A parent's CTE is shared between two paths only when the table, key, depth and the tables above it are the
+  same. Sharing by table and key alone made a hash depend on which column the planner met first.
+- A resolved column's signature in `rules.tsv` includes the parent's effective signature (its key when it
+  declares one, else its contributing columns), recursively: `parent rules <hash>` in the column's description.
+  Changing the parent's rules makes the child "not compared" too, instead of changing every child row silently.
+- The resolver's `CASE` casts to text (integer columns work). Its pattern is checked by PostgreSQL when the
+  lookup is read; Java-only syntax (named groups, `\p{..}`, possessive quantifiers) is refused at load.
+- A row whose columns are unchanged but whose referenced row changed is a change in `compare` (it was looked at
+  only through the raw row hash).
+- Without `--catalog` only declared `references:` count; foreign keys are read only with `--catalog`.

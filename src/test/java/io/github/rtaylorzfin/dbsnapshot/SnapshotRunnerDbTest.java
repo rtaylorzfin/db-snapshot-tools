@@ -470,6 +470,38 @@ public class SnapshotRunnerDbTest {
         assertTrue(verdict(before, same, "pr-o2"), verdict(before, same, "pr-o3").contains("VERDICT: no content added or lost"));
     }
 
+    /** A NULL in a key column is no key: those rows are matched by content; a key shared by rows is reported. */
+    @Test
+    public void nullKeysAreMatchedByContentAndASharedKeyIsWarnedAbout() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".nk (a integer, b text, v text)",
+                "INSERT INTO " + SCHEMA + ".nk VALUES (1,'x','p'),(NULL,'y','q'),(NULL,'y','r'),(2,'z','s'),(2,'z','s2')");
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".nk:\n    key: [a, b]\n";
+        Path reg = tmp.getRoot().toPath().resolve("nk.yaml");
+        Files.write(reg, rules.getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = tmp.getRoot().toPath().resolve("nk1");
+        o.schemas = List.of(SCHEMA);
+        o.hashes = true;
+        o.rows = true;
+        o.registry = reg.toString();
+        new SnapshotRunner(conn, o, new PrintStream(console)).run();
+        Path before = o.outdir;
+        assertTrue(console.toString(), console.toString().contains("warning: key [a,b] of " + SCHEMA + ".nk is not a key here: 2 rows have a NULL in a key column"
+                + " (matched by content, not by key); 1 keys are shared by 2 rows"));
+        assertTrue(read(before.resolve("rules.tsv")).contains("# keystats." + SCHEMA + ".nk=null_rows=2,duplicate_keys=1,duplicate_rows=1\n"));
+        long nullLines = Files.readAllLines(before.resolve("hashes/" + SCHEMA + ".nk.key.md5")).stream().filter(l -> l.startsWith("null:")).count();
+        assertEquals(2, nullLines);
+        // one NULL-key row changes, and both rows of the shared key change
+        exec("UPDATE " + SCHEMA + ".nk SET v = v || '!' WHERE v IN ('q','s','s2')");
+        Path after = contentSnapshot("nk2", rules, false);
+        String v = verdict(before, after, "nkout", true);
+        // the NULL-key row is lost and added (not an update: it has no key); the shared key is ambiguous (two rows to two rows)
+        assertTrue(v, v.contains(SCHEMA + ".nk (+1 added, -1 lost, 1 ambiguous key)"));
+        assertTrue(v, v.contains("rows with a NULL in a key column (before/after): 2/2"));
+        assertFalse(Files.exists(tmp.getRoot().toPath().resolve("nkout/rows/" + SCHEMA + ".nk.updated.tsv")));
+    }
+
     /** The db_link + record_attribution case: a re-numbered link is unchanged, a lost attribution and a changed link are found. */
     @Test
     public void aLinkRenumberedWithTheSameContentIsUnchangedAndAChangedLinkExplainsItsAttributions() throws Exception {
@@ -488,7 +520,7 @@ public class SnapshotRunnerDbTest {
         // record_attribution: B of L1 lost, and L3's attribution moved with its link (explained, not a separate finding)
         assertTrue(v, v.contains(SCHEMA + ".ra [may follow from changed rows it references: data_zdb_id -> " + SCHEMA + ".dbl] (+1 added, -2 lost)"));
         List<String> csv = Files.readAllLines(tmp.getRoot().toPath().resolve("out/comparison.csv"));
-        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith("data_zdb_id -> " + SCHEMA + ".dbl,,,")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith("data_zdb_id -> " + SCHEMA + ".dbl,,,,,")));
     }
 
     @Test
@@ -575,8 +607,8 @@ public class SnapshotRunnerDbTest {
         assertFalse(Files.exists(out.resolve("rows/" + SCHEMA + ".ra.added.tsv")));
         assertFalse("L3's attribution follows its link's key, so it is not reported", Files.exists(out.resolve("rows/" + SCHEMA + ".ra.updated.tsv")));
         List<String> csv = Files.readAllLines(out.resolve("comparison.csv"));
-        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",dbl,") && l.endsWith(",\"linked,acc\",1,0")));
-        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith(",\"data_zdb_id,source\",0,0")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",dbl,") && l.endsWith(",\"linked,acc\",1,0,,")));
+        assertTrue(csv.stream().anyMatch(l -> l.startsWith(SCHEMA + ",ra,") && l.endsWith(",\"data_zdb_id,source\",0,0,,")));
     }
 
     @Test
@@ -598,7 +630,7 @@ public class SnapshotRunnerDbTest {
         assertTrue(v, v.contains(SCHEMA + ".k (1 ambiguous key)"));
         List<String> amb = Files.readAllLines(tmp.getRoot().toPath().resolve("aout/rows/" + SCHEMA + ".k.ambiguous.tsv"));
         assertEquals(5, amb.size());
-        assertTrue(amb.get(0).startsWith("side\treal_hash\t"));
+        assertTrue(amb.get(0).startsWith("side\tid\t"));
     }
 
     @Test
@@ -746,10 +778,10 @@ public class SnapshotRunnerDbTest {
         String t = csv.stream().filter(l -> l.startsWith(SCHEMA + ",t,")).findFirst().get();
         // 4 rows -> 3; every raw hash changed (new ids), but only 2 real changes: the edit (1 added, 1 removed)
         // and the lost duplicate (1 removed, a duplicate copy)
-        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,,,,,", t);
-        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,,,,,"));
-        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,,,,,"));
-        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,,,,,"));
+        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,,,,,,,", t);
+        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,,,,,,,"));
+        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,,,,,,,"));
+        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,,,,,,,"));
 
         List<String> added = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".t.added.tsv"));
         assertEquals(2, added.size());   // header + the edited row

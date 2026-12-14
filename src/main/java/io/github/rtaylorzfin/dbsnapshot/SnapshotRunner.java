@@ -226,6 +226,9 @@ public class SnapshotRunner {
     /** How meaningful columns enter the real hash; see {@link ColumnSql}. */
     ColumnSql columnSql = ColumnSql.PLAIN;
 
+    /** table -> {rows with a NULL key column, duplicate keys, rows beyond the first of a duplicated key}, from writing key files. */
+    private final Map<String, long[]> keyStats = new java.util.TreeMap<>();
+
     private final Connection conn;
     private final Options opt;
     private final PrintStream out;
@@ -322,7 +325,6 @@ public class SnapshotRunner {
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
         Files.write(opt.outdir.resolve(RULES_FILE),
                 rules.registryBytes() != null ? rules.registryBytes() : NO_RULES_TEXT.getBytes(StandardCharsets.UTF_8));
-        RulesFile.write(opt.outdir, rules, cols.values(), header);
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder leftOut = new StringBuilder();
@@ -364,6 +366,10 @@ public class SnapshotRunner {
                 printer.printRecord(t.schema, t.table, r[0], r[1], String.join(";", excluded), r[2]);
             }
         }
+        for (Map.Entry<String, long[]> e : keyStats.entrySet()) {
+            header.put("keystats." + e.getKey(), "null_rows=" + e.getValue()[0] + ",duplicate_keys=" + e.getValue()[1] + ",duplicate_rows=" + e.getValue()[2]);
+        }
+        RulesFile.write(opt.outdir, rules, cols.values(), header);
         if (opt.referencesContent) {
             StringBuilder sb = new StringBuilder("table\tcolumn\tsource\tresolved\tdangling\tunmatched\ttargets\n");
             for (String[] r : refRows) {
@@ -488,16 +494,32 @@ public class SnapshotRunner {
             realHash = count == 0 ? "" : rd.hexDigest();
         }
         if (!keyCols.isEmpty()) {
-            // key_hash <TAB> real_hash, sorted: lets compare tell an updated row from one lost plus one added
-            StringBuilder ke = new StringBuilder("md5(ROW(");
+            // key_hash <TAB> real_hash, sorted: lets compare tell an updated row from one lost plus one added.
+            // A row with a NULL in a key column has no key: its key hash is 'null:' + its real hash, so such rows
+            // are matched by content (as without a key) and not lumped into one group.
+            StringBuilder inner = new StringBuilder();
+            StringBuilder keyList = new StringBuilder();
+            StringBuilder anyNull = new StringBuilder();
             for (int i = 0; i < keyCols.size(); i++) {
                 String e = pi != null && pi.plan.expr.containsKey(keyCols.get(i)) ? pi.plan.expr.get(keyCols.get(i)) : "snap_row." + ident(keyCols.get(i));
-                ke.append(i > 0 ? "," : "").append(e);
+                inner.append(", ").append(e).append(" AS snap_k").append(i);
+                keyList.append(i > 0 ? "," : "").append("s.snap_k").append(i);
+                anyNull.append(i > 0 ? " OR " : "").append("s.snap_k").append(i).append(" IS NULL");
             }
-            ke.append(")::text)");
+            KeyStatsStream ks;
             try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(hashes.resolve(t.fqn() + ".key.md5")), 1 << 16)) {
-                cm.copyOut("COPY (" + with + "SELECT kh, rh FROM (SELECT " + ke + " AS kh, " + (realExpr != null ? realExpr : "md5(snap_row::text)")
-                        + " AS rh FROM " + q + " snap_row" + joins + ") s ORDER BY kh COLLATE \"C\", rh COLLATE \"C\") TO STDOUT", os);
+                ks = new KeyStatsStream(os);
+                cm.copyOut("COPY (" + with + "SELECT kh, rh FROM (SELECT CASE WHEN " + anyNull + " THEN 'null:' || s.snap_rh ELSE md5(ROW(" + keyList + ")::text) END AS kh, s.snap_rh AS rh"
+                        + " FROM (SELECT " + (realExpr != null ? realExpr : "md5(snap_row::text)") + " AS snap_rh" + inner
+                        + " FROM " + q + " snap_row" + joins + ") s) t ORDER BY kh COLLATE \"C\", rh COLLATE \"C\") TO STDOUT", ks);
+                ks.flush();
+            }
+            keyStats.put(t.fqn(), new long[]{ks.nullKeyRows, ks.duplicateKeys, ks.duplicateRows});
+            if (ks.nullKeyRows > 0 || ks.duplicateRows > 0) {
+                out.println("       warning: key [" + String.join(",", keyCols) + "] of " + t.fqn() + " is not a key here: "
+                        + (ks.nullKeyRows > 0 ? ks.nullKeyRows + " rows have a NULL in a key column (matched by content, not by key)" : "")
+                        + (ks.nullKeyRows > 0 && ks.duplicateRows > 0 ? "; " : "")
+                        + (ks.duplicateRows > 0 ? ks.duplicateKeys + " keys are shared by " + (ks.duplicateRows + ks.duplicateKeys) + " rows (changes under a shared key are reported as ambiguous)" : ""));
             }
         }
         if (opt.rows) {
