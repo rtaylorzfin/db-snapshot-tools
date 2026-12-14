@@ -118,6 +118,49 @@ public class SnapshotRunnerDbTest {
         }
     }
 
+    @Test
+    public void snapshotKeepsAByteIdenticalCopyOfTheRulesAndPrintsTheRulesLine() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".p (v text)", "INSERT INTO " + SCHEMA + ".p VALUES ('a')");
+        // a file: copied byte for byte, comments and odd spacing included
+        String yaml = "# mine\nversion: 1\n\ntables:   # none\n  " + SCHEMA + ".p:\n    exclude:   [ v ]\n";
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        Path dir = tmp.getRoot().toPath().resolve("file-rules");
+        Path reg = tmp.getRoot().toPath().resolve("mine.yaml");
+        Files.write(reg, yaml.getBytes(StandardCharsets.UTF_8));
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.registry = reg.toString();
+        new SnapshotRunner(conn, o, new PrintStream(console)).run();
+        assertArrayEquals(Files.readAllBytes(reg), Files.readAllBytes(dir.resolve("rules.yaml")));
+        String sha = ChurnColumns.sha256(Files.readAllBytes(reg)).substring(0, 12);
+        assertTrue(console.toString(), console.toString().startsWith("Rules: " + reg + " (sha256 " + sha + ")\n"));
+        assertTrue(read(dir.resolve("registry.txt")).contains("origin=file\n"));
+
+        // bundled: the copy is the jar's file
+        console.reset();
+        dir = tmp.getRoot().toPath().resolve("bundled-rules");
+        o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.registry = "zfin";
+        new SnapshotRunner(conn, o, new PrintStream(console)).run();
+        assertArrayEquals(ChurnColumns.bundledBytes("zfin"), Files.readAllBytes(dir.resolve("rules.yaml")));
+        assertTrue(console.toString(), console.toString().startsWith("Rules: zfin (bundled in the jar, sha256 "
+                + ChurnColumns.sha256(ChurnColumns.bundledBytes("zfin")).substring(0, 12) + "; see 'registries show zfin')\n"));
+        assertTrue(read(dir.resolve("registry.txt")).contains("origin=bundled\n"));
+
+        // none: a comment-only file and "automatic only"
+        console.reset();
+        dir = tmp.getRoot().toPath().resolve("no-rules");
+        o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        new SnapshotRunner(conn, o, new PrintStream(console)).run();
+        assertEquals(SnapshotRunner.NO_RULES_TEXT, read(dir.resolve("rules.yaml")));
+        assertTrue(console.toString(), console.toString().startsWith("Rules: automatic only\n"));
+    }
+
     private Path snapshotWithRulesFile(String name, String yaml) throws Exception {
         Path reg = tmp.getRoot().toPath().resolve(name + ".yaml");
         Files.write(reg, yaml.getBytes(StandardCharsets.UTF_8));

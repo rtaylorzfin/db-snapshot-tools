@@ -1,5 +1,7 @@
-# ZFIN's per-table overrides for the churn columns (meaningful-content hashing), used by
-# snapshot and churn-columns (--registry zfin).
+# ZFIN's rules for which columns count as content (bundled as --registry zfin).
+#
+# Per-table overrides for the churn columns (meaningful-content hashing), used by
+# snapshot and churn-columns.
 #
 # The auto rules already exclude date/time columns, integer id / *_id columns and
 # a sole integer primary key, so most churning tables need no entry here

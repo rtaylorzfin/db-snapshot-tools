@@ -52,6 +52,23 @@ public class ChurnRules {
     private boolean acrossDatabases;
     private String registryName = "none";
     private String registrySha256 = ChurnColumns.sha256(new byte[0]);
+    private String registryOrigin = ORIGIN_NONE;
+    private byte[] registryBytes;
+
+    /** Where the rules came from (recorded in registry.txt). */
+    public static final String ORIGIN_NONE = "none";
+    public static final String ORIGIN_BUNDLED = "bundled";
+    public static final String ORIGIN_FILE = "file";
+
+    /** {@link #ORIGIN_NONE}, {@link #ORIGIN_BUNDLED} or {@link #ORIGIN_FILE}. */
+    public String registryOrigin() {
+        return registryOrigin;
+    }
+
+    /** The rules file exactly as read, or null for "none". */
+    public byte[] registryBytes() {
+        return registryBytes;
+    }
 
     /** Which rules file these came from: "none", a bundled name such as "zfin", or the path given. */
     public String registryName() {
@@ -63,9 +80,11 @@ public class ChurnRules {
         return registrySha256;
     }
 
-    ChurnRules identity(String name, String sha256) {
+    ChurnRules identity(String name, String sha256, String origin, byte[] bytes) {
         this.registryName = name;
         this.registrySha256 = sha256;
+        this.registryOrigin = origin;
+        this.registryBytes = bytes;
         return this;
     }
 

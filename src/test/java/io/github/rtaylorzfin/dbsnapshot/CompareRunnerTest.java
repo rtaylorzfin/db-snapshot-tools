@@ -207,12 +207,15 @@ public class CompareRunnerTest {
         Path a = snapshot("a", "public,t,1,x,,x\n");
         write(b.resolve("registry.txt"), "name=zfin\nsha256=aaaaaaaaaaaaaaaaaaaaaaaa\n");
         write(a.resolve("registry.txt"), "name=my.tsv\nsha256=bbbbbbbbbbbbbbbbbbbbbbbb\n");
+        write(b.resolve("rules.yaml"), "version: 1\n");
         Path out = tmp.getRoot().toPath().resolve("out");
         try {
             compare(b, a, out, true);
             fail();
         } catch (UsageException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("different registries"));
+            // names both snapshots' rules.yaml, so they can be diffed; one is missing here (an older snapshot)
+            assertTrue(e.getMessage(), e.getMessage().contains("diff " + b.resolve("rules.yaml") + " (no " + a.resolve("rules.yaml") + ": taken with an older version)"));
+            assertTrue(e.getMessage(), e.getMessage().contains("different rules"));
             assertTrue(e.getMessage().contains("zfin sha256 aaaaaaaaaaaa"));
             assertTrue(e.getMessage().contains("my.tsv sha256 bbbbbbbbbbbb"));
         }
@@ -363,5 +366,37 @@ public class CompareRunnerTest {
 
     private static String read(Path p) throws IOException {
         return new String(Files.readAllBytes(p), StandardCharsets.ISO_8859_1);
+    }
+
+    @Test
+    public void compareStatesTheRulesOfBothSidesAndTheMismatchNamesTheFiles() throws IOException {
+        Path b = snapshot("b", "public,t,1,x,,x\n");
+        Path a = snapshot("a", "public,t,1,x,,x\n");
+        String sha = "47b1396578681bde0dd26ed40e698067bd4ba0592a320edce9608cdaf1aa1841";
+        write(b.resolve("registry.txt"), "name=zfin\nsha256=" + sha + "\norigin=bundled\n");
+        write(a.resolve("registry.txt"), "name=zfin\nsha256=" + sha + "\norigin=bundled\n");
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        new CompareRunner(b, a, tmp.getRoot().toPath().resolve("o"), true, new PrintStream(console)).run();
+        String text = console.toString();
+        assertTrue(text, text.contains("Rules (before): zfin (bundled in the jar, sha256 47b139657868; see 'registries show zfin')"));
+        assertTrue(text, text.contains("Rules (after):  zfin (bundled in the jar, sha256 47b139657868; see 'registries show zfin')"));
+
+        // a file and no rules at all
+        write(a.resolve("registry.txt"), "name=/p/mine.yaml\nsha256=" + "b".repeat(64) + "\norigin=file\n");
+        write(b.resolve("registry.txt"), "name=none\nsha256=" + "c".repeat(64) + "\norigin=none\n");
+        write(a.resolve("rules.yaml"), "version: 1\n");
+        write(b.resolve("rules.yaml"), "# automatic rules only\n");
+        try {
+            new CompareRunner(b, a, tmp.getRoot().toPath().resolve("o2"), true, new PrintStream(console)).run();
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("before: none sha256 cccccccccccc, after: /p/mine.yaml sha256 bbbbbbbbbbbb"));
+            assertTrue(e.getMessage(), e.getMessage().contains("diff " + b.resolve("rules.yaml") + " " + a.resolve("rules.yaml")));
+        }
+        // old snapshots without origin= are still understood
+        write(a.resolve("registry.txt"), "name=zfin\nsha256=" + sha + "\n");
+        assertEquals("bundled", SnapshotRunner.readRegistry(a)[2]);
+        write(a.resolve("registry.txt"), "name=my.yaml\nsha256=" + sha + "\n");
+        assertEquals("file", SnapshotRunner.readRegistry(a)[2]);
     }
 }

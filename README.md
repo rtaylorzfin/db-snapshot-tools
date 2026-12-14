@@ -40,7 +40,7 @@ or `VERDICT: content changed in 2 tables: public.a (+1 added, -1 lost), public.b
 ### In a ZFIN stack
 
 A ZFIN stack sets `ZFIN_PROPERTIES_PATH`, so no connection flags are needed. Use ZFIN's rules
-(`--registry zfin`, below) and a path inside the worktree, because `z run` starts a fresh container
+(`--registry zfin`, [its rules file](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml), and below) and a path inside the worktree, because `z run` starts a fresh container
 and anything under `/tmp` is gone when it exits:
 
 ```bash
@@ -66,7 +66,8 @@ Writes under `--outdir` (created with parents; there is no default location):
 ```
 summary.csv                       one row per table: row count, content hash, excluded columns, real hash
 mode.txt                          same-db or across-databases (see below)
-registry.txt                      the rules used: name, SHA-256 of the rules, same-db columns left out
+registry.txt                      the rules used: name, origin, SHA-256 of the rules, same-db columns left out
+rules.yaml                        a copy of the rules file used, byte for byte (a one-line comment with no --registry)
 hashes/<schema>.<table>.md5       sorted per-row hashes                      (--with-hashes)
 hashes/<schema>.<table>.real.md5  same, over the meaningful columns          (tables with churn columns)
 rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--with-rows)
@@ -81,7 +82,7 @@ rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--
 | `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
 | `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
 | `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
-| `--registry SPEC` | churn column rules: a file, or the bundled name `zfin` (default: none) `[REGISTRY]` |
+| `--registry SPEC` | churn column rules: a file, or a bundled name such as [`zfin`](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) (see `registries`, below; default: none) `[REGISTRY]` |
 | `--across-databases` | see "Comparing two different databases" |
 | `--db`, `--host`, `--user`, `--jdbc-url` | the connection `[DBNAME, PGHOST, PGUSER]` |
 
@@ -154,10 +155,14 @@ more** (since 0.2.0; only ZFIN's bundled file ever used it): a `.tsv` file is re
 here.
 
 `--registry FILE` reads a file; `--registry zfin` is ZFIN's own rules, bundled in the jar for
-convenience (`src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml`). Changing
+convenience: [`registries/zfin.yaml` on GitHub](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) is the file in the repository, and
+`registries show zfin` prints the copy inside the jar you actually have (`registries` lists the
+bundled ones, with size and SHA-256; neither needs a database). Changing
 the bundled rules means a new release of this tool; to use different rules, pass a file. Each
-snapshot records which rules it used (name and SHA-256 of their contents) in `registry.txt`, and
-`compare` refuses a mismatch. The SHA is that of the YAML file, so snapshots taken with 0.1.x
+snapshot prints a `Rules:` line first (e.g. `Rules: zfin (bundled in the jar, sha256 47b139657868; see
+'registries show zfin')`), keeps a copy of the rules as `rules.yaml` and records their name, origin and
+SHA-256 in `registry.txt`; `compare` prints the line for both sides, and refuses a mismatch, naming the two
+`rules.yaml` files so they can be diffed. The SHA is that of the YAML file, so snapshots taken with 0.1.x
 (a TSV file's SHA) are refused against 0.2.0 ones: retake the older side.
 
 ## Comparing two different databases (`--across-databases`)

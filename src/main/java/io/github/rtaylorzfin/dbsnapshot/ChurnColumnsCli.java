@@ -15,7 +15,7 @@ public final class ChurnColumnsCli {
             "",
             "Print one line per table: schema|table|excluded_cols|meaningful_cols (columns ';'-separated).",
             "  --schemas s1,s2   only these schemas (default: all user schemas)   [SCHEMAS]",
-            "  --registry SPEC   rules: a file, or the bundled name 'zfin' (default: none)  [REGISTRY]",
+            "  --registry SPEC   rules: a file, or a bundled name such as 'zfin' (see 'registries') (default: none)  [REGISTRY]",
             "  --across-databases  resolve registry 'same-db' lines as exclude (default: as include)",
             "  --db NAME  --host HOST  --user USER  --jdbc-url URL   as for snapshot");
 

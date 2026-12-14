@@ -22,3 +22,16 @@ same as v0.1.x.
 
 **Docs:** design for resolving references (direct, and through a lookup table such as
 `zdb_object_type`) in `docs/design-hash-referenced-row.md`. Design only; nothing built.
+
+**The bundled rules are visible.**
+
+- `registries` lists the rules files bundled in the jar (name, size, short SHA-256, first comment
+  line); `registries show zfin` prints the bundled YAML exactly, comments included. Neither needs a
+  database. Both are in `--help`.
+- Each snapshot keeps a copy of the rules it used as `rules.yaml`, byte for byte (a one-line comment
+  when taken without `--registry`), and `registry.txt` gains an `origin=` line (bundled, file or
+  none).
+- `snapshot` prints a `Rules:` line first, e.g. `Rules: zfin (bundled in the jar, sha256 47b139657868;
+  see 'registries show zfin')`; `compare` prints one for each side, and when it refuses mismatched
+  rules it names both snapshots' `rules.yaml` so they can be diffed.
+- No change to hashing or comparison results.

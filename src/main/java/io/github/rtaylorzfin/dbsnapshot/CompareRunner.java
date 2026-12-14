@@ -111,6 +111,15 @@ public class CompareRunner {
         return m;
     }
 
+    private static String rulesFile(Path snapshotDir) {
+        Path f = snapshotDir.resolve(SnapshotRunner.RULES_FILE);
+        return Files.isRegularFile(f) ? f.toString() : "(no " + f + ": taken with an older version)";
+    }
+
+    private static String rulesLine(String[] reg) {
+        return reg == null ? "not recorded (taken with an older version)" : ChurnColumns.rulesLine(reg[0], reg[1], reg[2]);
+    }
+
     private static String describe(String[] reg) {
         return reg == null ? "not recorded" : reg[0] + " sha256 " + reg[1].substring(0, Math.min(12, reg[1].length()));
     }
@@ -141,10 +150,13 @@ public class CompareRunner {
         String[] bReg = SnapshotRunner.readRegistry(before);
         String[] aReg = SnapshotRunner.readRegistry(after);
         if ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1]))) {
-            throw new UsageException("the snapshots were taken with different registries (before: " + describe(bReg)
+            throw new UsageException("the snapshots were taken with different rules (before: " + describe(bReg)
                     + ", after: " + describe(aReg) + "), so their real hashes leave out different columns and cannot be compared."
-                    + " Retake one of them with the same --registry.");
+                    + " Each snapshot keeps the rules it used: diff " + rulesFile(before) + " " + rulesFile(after)
+                    + ". Retake one of them with the same --registry.");
         }
+        out.println("Rules (before): " + rulesLine(bReg));
+        out.println("Rules (after):  " + rulesLine(aReg));
         Map<String, String> sameDb = SnapshotRunner.readSameDbLeftOut(after);
         sameDb.putAll(SnapshotRunner.readSameDbLeftOut(before));
         out.println("Churn mode: " + bMode + (bMode.equals(SnapshotRunner.MODE_ACROSS_DATABASES)

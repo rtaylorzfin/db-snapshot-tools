@@ -19,6 +19,8 @@ public final class ChurnColumns {
 
     /** Bundled registries, chosen by name with {@code --registry NAME}. */
     public static final String BUNDLED_ZFIN = "zfin";
+    /** Every bundled rules file, by name. */
+    public static final List<String> BUNDLED = List.of(BUNDLED_ZFIN);
     private static final String RESOURCE_DIR = "registries/";
 
     /**
@@ -32,12 +34,7 @@ public final class ChurnColumns {
         }
         byte[] bytes;
         if (spec.equals(BUNDLED_ZFIN)) {
-            try (java.io.InputStream in = ChurnColumns.class.getResourceAsStream(RESOURCE_DIR + spec + ".yaml")) {
-                if (in == null) {
-                    throw new UsageException("bundled registry missing from the jar: " + spec);
-                }
-                bytes = in.readAllBytes();
-            }
+            bytes = bundledBytes(spec);
         } else {
             Path path = Path.of(spec);
             if (spec.endsWith(".tsv")) {
@@ -50,7 +47,33 @@ public final class ChurnColumns {
         }
         String source = spec.equals(BUNDLED_ZFIN) ? "registries/" + spec + ".yaml" : spec;
         return ChurnRules.parse(new java.io.StringReader(new String(bytes, StandardCharsets.UTF_8)), source)
-                .identity(spec, sha256(bytes));
+                .identity(spec, sha256(bytes), spec.equals(BUNDLED_ZFIN) ? ChurnRules.ORIGIN_BUNDLED : ChurnRules.ORIGIN_FILE, bytes);
+    }
+
+    /** The bundled rules file {@code name}, exactly as shipped in the jar. */
+    public static byte[] bundledBytes(String name) throws IOException {
+        if (!BUNDLED.contains(name)) {
+            throw new UsageException("no bundled rules named '" + name + "' (bundled: " + String.join(", ", BUNDLED) + ")");
+        }
+        try (java.io.InputStream in = ChurnColumns.class.getResourceAsStream(RESOURCE_DIR + name + ".yaml")) {
+            if (in == null) {
+                throw new UsageException("bundled registry missing from the jar: " + name);
+            }
+            return in.readAllBytes();
+        }
+    }
+
+    /** The rules line printed at the start of snapshot and compare output. */
+    public static String rulesLine(String name, String sha256, String origin) {
+        String sha = sha256.substring(0, Math.min(12, sha256.length()));
+        switch (origin) {
+            case ChurnRules.ORIGIN_BUNDLED:
+                return name + " (bundled in the jar, sha256 " + sha + "; see 'registries show " + name + "')";
+            case ChurnRules.ORIGIN_FILE:
+                return name + " (sha256 " + sha + ")";
+            default:
+                return "automatic only";
+        }
     }
 
     public static String sha256(byte[] bytes) {

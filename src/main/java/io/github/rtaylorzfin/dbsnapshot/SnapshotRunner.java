@@ -47,6 +47,9 @@ public class SnapshotRunner {
     public static final String MODE_FILE = "mode.txt";
     /** name= and sha256= of the registry the excluded sets came from, next to mode.txt. */
     public static final String REGISTRY_FILE = "registry.txt";
+    /** A copy of the rules file the snapshot used, byte for byte (a one-line comment when there was none). */
+    public static final String RULES_FILE = "rules.yaml";
+    static final String NO_RULES_TEXT = "# automatic rules only: this snapshot was taken without --registry\n";
     public static final String MODE_SAME_DB = "same-db";
     public static final String MODE_ACROSS_DATABASES = "across-databases";
     /** How both tools write CSV: comma, quote only when needed, "\n" line ends (Commons CSV defaults to "\r\n"). */
@@ -135,14 +138,21 @@ public class SnapshotRunner {
         }
         String name = "";
         String sha = "";
+        String origin = null;
         for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
             if (line.startsWith("name=")) {
                 name = line.substring(5);
             } else if (line.startsWith("sha256=")) {
                 sha = line.substring(7);
+            } else if (line.startsWith("origin=")) {
+                origin = line.substring(7);
             }
         }
-        return new String[]{name, sha};
+        if (origin == null) { // written by 0.1.x / early 0.2: infer
+            origin = name.equals("none") ? ChurnRules.ORIGIN_NONE
+                    : ChurnColumns.BUNDLED.contains(name) ? ChurnRules.ORIGIN_BUNDLED : ChurnRules.ORIGIN_FILE;
+        }
+        return new String[]{name, sha, origin};
     }
 
     /** table -> same-db columns that a snapshot (taken with --across-databases) left out of its real hash. */
@@ -230,7 +240,10 @@ public class SnapshotRunner {
         ChurnRules rules = ChurnColumns.loadRegistry(opt.registry).acrossDatabases(opt.acrossDatabases);
         Map<String, ChurnRules.TableColumns> cols = ChurnColumns.resolve(conn, opt.schemas, opt.tables, rules);
 
+        out.println("Rules: " + ChurnColumns.rulesLine(rules.registryName(), rules.registrySha256(), rules.registryOrigin()));
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
+        Files.write(opt.outdir.resolve(RULES_FILE),
+                rules.registryBytes() != null ? rules.registryBytes() : NO_RULES_TEXT.getBytes(StandardCharsets.UTF_8));
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder leftOut = new StringBuilder();
@@ -241,7 +254,7 @@ public class SnapshotRunner {
             }
         }
         Files.write(opt.outdir.resolve(REGISTRY_FILE),
-                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256()
+                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\norigin=" + rules.registryOrigin()
                         + "\nsame_db_left_out=" + leftOut + "\n").getBytes(StandardCharsets.UTF_8));
         Path tmp = opt.outdir.resolve(SUMMARY + ".tmp");
         try (CSVPrinter printer = new CSVPrinter(Files.newBufferedWriter(tmp, StandardCharsets.UTF_8), CSV_FORMAT)) {
