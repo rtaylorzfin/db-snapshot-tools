@@ -224,6 +224,15 @@ catalog at each snapshot instead of guessing from names, keep the registry for w
 add a `rules` command that shows where each rule came from, and compare table by table when the rules
 differ. See [docs/design-catalog-rules.md](docs/design-catalog-rules.md).
 
+**Natural keys.** Declare a `key:` per table (the columns that say *which* row it is), so that a row
+whose other columns changed is one **update** that names the column (`dblink_length: 1200 -> 1350`),
+not one row lost plus one added. Updated rows would get their own count in `comparison.csv` and a
+`rows/<table>.updated.tsv` with before and after values; a key that is not unique is reported, not
+guessed. Key columns can be references resolved by content, which is what lets `record_attribution`
+be compared against `db_link` without ZFIN's hand-made `CSVMerge` join. ZFIN's `CSVDiff` already does
+this for the GO load jobs' curator workbooks; those stay as they are. See
+[docs/design-natural-keys.md](docs/design-natural-keys.md).
+
 **Run from the dev-stacks orchestrator.** The jar could be the first "z extension", installed and run
 as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names and output directories.
 
