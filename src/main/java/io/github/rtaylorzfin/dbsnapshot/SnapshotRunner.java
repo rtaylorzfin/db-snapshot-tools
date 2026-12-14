@@ -73,8 +73,8 @@ public class SnapshotRunner {
         public boolean force;
         public String registry;   // null: no registry; "zfin": bundled; else a file path
         public boolean acrossDatabases;
-        /** Read generated (identity / nextval) columns from the catalog; --no-catalog turns it off. */
-        public boolean catalog = true;
+        /** --catalog: also read generated (identity / nextval) columns and foreign keys from the database catalog. */
+        public boolean catalog;
         /** "id" (default) hashes a reference as its id; "content" as the referenced row's content. */
         public boolean referencesContent;
         public int referenceDepth = References.DEFAULT_DEPTH;
@@ -106,7 +106,7 @@ public class SnapshotRunner {
             o.hashes = a.has("with-hashes") || o.rows;   // rows are keyed by hash
             o.force = a.has("force");
             o.acrossDatabases = a.has("across-databases");
-            o.catalog = !a.has("no-catalog");
+            o.catalog = a.has("catalog");
             String refs = a.get("references") == null ? "id" : a.get("references");
             if (!refs.equals("id") && !refs.equals("content")) {
                 throw new UsageException("--references: expected id or content, not '" + refs + "'");

@@ -162,8 +162,8 @@ public class CompareRunner {
         RulesFile aRules = RulesFile.read(after);
         boolean perTable = bRules != null && aRules != null;
         if (perTable) {
-            String bc = bRules.header.getOrDefault("catalog", "on");
-            String ac = aRules.header.getOrDefault("catalog", "on");
+            String bc = bRules.header.getOrDefault("catalog", "off");
+            String ac = aRules.header.getOrDefault("catalog", "off");
             String br = bRules.header.getOrDefault("references", "id");
             String ar = aRules.header.getOrDefault("references", "id");
             if (!br.equals(ar)) {
@@ -174,7 +174,7 @@ public class CompareRunner {
             if (!bc.equals(ac)) {
                 throw new UsageException("the snapshots differ in whether the database catalog was read (before: catalog " + bc
                         + ", after: catalog " + ac + "), which changes how every table is read, so they cannot be compared."
-                        + " Retake one of them with the same --no-catalog setting.");
+                        + " Retake one of them with the same --catalog setting.");
             }
         }
         if (!perTable && ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1])))) {

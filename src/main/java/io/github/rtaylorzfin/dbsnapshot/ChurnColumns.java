@@ -141,7 +141,7 @@ public final class ChurnColumns {
                     String type = rs.getString(4);
                     String generated = rs.getString(6);
                     ChurnRules.Decision dec = rules.decide(fqn, col, type, rs.getBoolean(5), generated);
-                    tc.columns.add(new ChurnRules.ColumnInfo(col, type, dec.churn, dec.source, rs.getString(7), declaredText(rules.declaredReference(fqn, col)), generated != null, rs.getBoolean(5)));
+                    tc.columns.add(new ChurnRules.ColumnInfo(col, type, dec.churn, dec.source, rules.catalog() ? rs.getString(7) : null, declaredText(rules.declaredReference(fqn, col)), generated != null, rs.getBoolean(5)));
                     if (dec.churn) {
                         tc.excluded.add(col);
                     } else {

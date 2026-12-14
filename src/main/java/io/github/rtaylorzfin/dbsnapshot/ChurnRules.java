@@ -397,8 +397,11 @@ public class ChurnRules {
         return directives.get(schemaTable + "|" + column);
     }
 
-    /** Whether the PostgreSQL catalog is consulted for generated (identity / nextval) columns; default on. */
-    private boolean catalog = true;
+    /**
+     * Whether the PostgreSQL catalog is consulted: generated (identity / nextval) columns are excluded and
+     * single-column foreign keys count as references. Opt-in ({@code --catalog}); off is the 0.2 behaviour.
+     */
+    private boolean catalog = false;
 
     public ChurnRules catalog(boolean on) {
         this.catalog = on;

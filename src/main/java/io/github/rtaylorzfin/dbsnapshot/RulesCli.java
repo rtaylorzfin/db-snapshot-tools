@@ -25,16 +25,18 @@ public final class RulesCli {
             "  --across-databases  resolve 'same-db' columns as for a cross-database snapshot",
             "  --references M      id (default) or content: show which references would be resolved to the",
             "                      referenced row's content, and why (see snapshot --help)",
-            "  --no-catalog        do not read generated (identity / nextval) columns from the catalog",
+            "  --catalog           also apply the catalog layer: generated (identity / nextval) columns and",
+            "                      foreign keys (as for snapshot --catalog). --check turns it on itself, since",
+            "                      the guesses it lists are the ones the catalog does not explain",
             "  --format F          table (default); registry (a YAML rules file freezing the effective",
-            "                      rules, loadable with --no-catalog); pipe (schema|table|excluded|meaningful)",
+            "                      rules, the same with or without --catalog); pipe (schema|table|excluded|meaningful)",
             "  --check             list the integer id columns the name rules only guess about:",
             "                      not generated and not a foreign key, so only their name excludes them",
             "  --db NAME  --host HOST  --user USER  --jdbc-url URL   as for snapshot");
 
     static CliArgs.Spec spec() {
         return new CliArgs.Spec().value("schemas", "SCHEMAS").value("registry", "REGISTRY").bool("across-databases", null)
-                .bool("no-catalog", null).value("references", null).value("reference-depth", null).value("format", null).bool("check", null)
+                .bool("catalog", null).value("references", null).value("reference-depth", null).value("format", null).bool("check", null)
                 .value("db", "DBNAME").value("host", "PGHOST").value("user", "PGUSER").value("jdbc-url", null)
                 .bool("help", null).positionals();
     }
@@ -55,7 +57,7 @@ public final class RulesCli {
                 throw new UsageException("--format: expected table, registry or pipe, not '" + format + "'");
             }
             ChurnRules rules = ChurnColumns.loadRegistry(a.get("registry"))
-                    .acrossDatabases(a.has("across-databases")).catalog(!a.has("no-catalog"));
+                    .acrossDatabases(a.has("across-databases")).catalog(a.has("catalog") || a.has("check"));
             try (Connection c = SnapshotDb.connect(a, env)) {
                 Map<String, ChurnRules.TableColumns> tables =
                         ChurnColumns.resolve(c, CliArgs.splitList(a.get("schemas")), a.positional(), rules);

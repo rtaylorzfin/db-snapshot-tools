@@ -246,12 +246,15 @@ public class ChurnRulesTest {
     @Test
     public void theCatalogExcludesGeneratedColumnsTheNamesMiss() throws Exception {
         ChurnRules r = rules("");
+        assertFalse("the catalog layer is opt-in", r.catalog());
+        assertFalse(r.decide("public.t", "serial_no", "integer", false, "identity column").churn);
+        r.catalog(true);
         ChurnRules.Decision d = r.decide("public.t", "serial_no", "integer", false, "identity column");
         assertTrue(d.churn);
         assertEquals("catalog: identity column", d.source);
         // a name rule that already caught it keeps its own source, so ZFIN's 241 nextval columns read as before
         assertEquals("name rule: integer id", r.decide("public.t", "psg_id", "integer", false, "default nextval()").source);
-        // off: as before 0.3
+        // off: as in 0.2
         assertFalse(r.catalog(false).decide("public.t", "serial_no", "integer", false, "identity column").churn);
         // the rules file still has the last word
         ChurnRules keep = rules("  public.t:\n    include: [serial_no]\n");

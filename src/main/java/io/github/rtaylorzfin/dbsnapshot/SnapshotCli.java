@@ -26,12 +26,16 @@ public final class SnapshotCli {
             "  --registry SPEC    churn column rules: a file, or a bundled name such as 'zfin' (default: none,",
             "                     the automatic rules only). 'registries' lists the bundled ones and",
             "                     'registries show zfin' prints one. A copy is kept as rules.yaml  [REGISTRY]",
-            "  --no-catalog       do not read generated (identity / nextval) columns from the database",
-            "                     catalog; only the name rules and the rules file decide (as before 0.3)",
+            "  --catalog          also read the database catalog: columns the database generates (identity or",
+            "                     nextval() default) count as churn, and single-column foreign keys count as",
+            "                     references for --references content. Off by default: the name rules and the",
+            "                     rules file alone decide, as in 0.2. Recorded in the snapshot; two snapshots",
+            "                     must agree on it to be compared",
             "  --references M     id (default): a column that points at another table is hashed as its id;",
             "                     content: as the content of the row it points at, when the target's key churns",
-            "                     (rules file 'references', and foreign keys). Right across databases; excludes",
-            "                     --across-databases.  --reference-depth N  how far to follow (default 3)",
+            "                     (the rules file's 'references'; with --catalog also foreign keys). Right across",
+            "                     databases; excludes --across-databases.",
+            "                     --reference-depth N  hops to follow, 0 = none (default 3)",
             "  --across-databases leave out ids that differ between independent loads (registry 'same-db'",
             "                     lines); use when the other snapshot is from another database",
             "  --db NAME          database (default: from JDBC_URL, see --jdbc-url)         [DBNAME]",
@@ -45,7 +49,7 @@ public final class SnapshotCli {
         return new CliArgs.Spec()
                 .value("outdir", "OUTDIR").value("tables", "TABLES").value("schemas", "SCHEMAS")
                 .value("exclude", "EXCLUDE").bool("with-hashes", null).bool("with-rows", "ROWS")
-                .bool("force", null).bool("across-databases", null).bool("no-catalog", null).value("references", null).value("reference-depth", null).value("registry", "REGISTRY").value("db", "DBNAME")
+                .bool("force", null).bool("across-databases", null).bool("catalog", null).value("references", null).value("reference-depth", null).value("registry", "REGISTRY").value("db", "DBNAME")
                 .value("host", "PGHOST").value("user", "PGUSER").value("jdbc-url", null)
                 .bool("help", null);
     }

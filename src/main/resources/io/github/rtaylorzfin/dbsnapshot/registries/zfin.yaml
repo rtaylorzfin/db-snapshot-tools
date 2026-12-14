@@ -85,8 +85,12 @@ tables:
   # phenotype_observation_generated is the backstop).
   # genotype_figure_fast_search has no entry: gffs_psg_id and gffs_pg_id are churn in every mode
   # (the auto rules for integer *_id columns); genotype, figure, fish, ... identify its rows.
+  # ptfs_psg_id points at phenotype_observation_generated (a foreign key in the database too; declared here
+  # so --references content does not need --catalog to follow it).
   public.pheno_term_fast_search:
     same-db: [ptfs_psg_id]
+    references:
+      ptfs_psg_id: public.phenotype_observation_generated.psg_id
 
   # expression_result2 is curated, not regenerated, so xpatres_pk_id is stable.
   public.expression_term_fast_search:

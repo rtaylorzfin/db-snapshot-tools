@@ -63,6 +63,9 @@ public class SnapshotRunnerDbTest {
         }
     }
 
+    /** Set by a test that wants the catalog layer (--catalog); off by default, as in the tool. */
+    private boolean catalog;
+
     private Path snapshot(String name, boolean rows) throws Exception {
         Path dir = tmp.getRoot().toPath().resolve(name);
         SnapshotRunner.Options o = new SnapshotRunner.Options();
@@ -70,6 +73,7 @@ public class SnapshotRunnerDbTest {
         o.schemas = List.of(SCHEMA);
         o.hashes = true;
         o.rows = rows;
+        o.catalog = catalog;
         new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
         return dir;
     }
@@ -140,22 +144,23 @@ public class SnapshotRunnerDbTest {
     @Test
     public void rulesShowsEachColumnsRoleAndTheRuleThatDecidedIt() throws Exception {
         catalogTables();
-        String out = rulesOutput(SCHEMA + ".c");
+        String out = rulesOutput("--catalog", SCHEMA + ".c");
         assertTrue(out, out.contains("serial_no   excluded  catalog: identity column"));
         assertTrue(out, out.contains("legacy      excluded  catalog: default nextval()"));
         assertTrue(out, out.contains("parent_ref  hashed    reference -> " + SCHEMA + ".parent.pk; hashed as id (default: hashed)"));
         assertTrue(out, out.contains("tag         hashed    default: hashed"));
         assertTrue(out, out.contains("other_id    excluded  name rule: integer id"));
         assertTrue(out, out.contains("made        excluded  name rule: date/time"));
-        // no catalog: only the names count, so the generated columns are hashed again (as before 0.3)
-        String off = rulesOutput("--no-catalog", SCHEMA + ".c");
+        // the default has no catalog layer: only the names count, so the generated columns are hashed (as in 0.2)
+        String off = rulesOutput(SCHEMA + ".c");
         assertTrue(off, off.contains("serial_no   hashed    default: hashed"));
+        assertTrue(off, off.contains("parent_ref  hashed    default: hashed"));   // and a foreign key is not shown either
         // --check lists the guesses: other_id (not generated, not an FK); not parent_ref (an FK, hashed) or serial_no (generated)
         String check = rulesOutput("--check", SCHEMA + ".c");
         assertTrue(check, check.contains(SCHEMA + ".c.other_id  integer"));
         assertFalse(check, check.contains("serial_no"));
-        // the frozen rules are YAML, and loading them with --no-catalog reproduces the effective rules
-        String yaml = rulesOutput("--format", "registry", SCHEMA + ".c");
+        // the frozen rules are YAML, and loading them reproduces the effective rules with or without --catalog
+        String yaml = rulesOutput("--catalog", "--format", "registry", SCHEMA + ".c");
         assertTrue(yaml, yaml.contains("  " + SCHEMA + ".c:\n    exclude: [serial_no, legacy]\n"));
         ChurnRules frozen = ChurnRules.parse(new java.io.StringReader(yaml), "frozen.yaml").catalog(false);
         assertTrue(frozen.isChurn(SCHEMA + ".c", "serial_no", "integer", false));
@@ -165,14 +170,16 @@ public class SnapshotRunnerDbTest {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         ByteArrayOutputStream e = new ByteArrayOutputStream();
         ChurnColumnsCli.run(new String[]{"--jdbc-url", System.getenv("SNAPSHOT_TEST_JDBC_URL"), SCHEMA + ".c"}, java.util.Map.of(), new PrintStream(o), new PrintStream(e));
-        assertEquals(SCHEMA + "|c|serial_no;legacy;other_id;made|parent_ref;tag\n", o.toString());
+        assertEquals(SCHEMA + "|c|other_id;made|serial_no;legacy;parent_ref;tag\n", o.toString());   // 0.2's output: no catalog layer
         assertTrue(e.toString().contains("deprecated"));
     }
 
     @Test
     public void aSnapshotRecordsItsRulesAndTheCatalogSetting() throws Exception {
         catalogTables();
+        catalog = true;
         Path on = snapshot("cat-on", false);
+        catalog = false;
         List<String> lines = Files.readAllLines(on.resolve("rules.tsv"));
         assertTrue(lines.contains("# catalog=on"));
         assertTrue(lines.contains(SCHEMA + ".c\tserial_no\texcluded\tcatalog: identity column\t"));
@@ -191,14 +198,7 @@ public class SnapshotRunnerDbTest {
     }
 
     private Path snapshotNoCatalog(String name) throws Exception {
-        Path dir = tmp.getRoot().toPath().resolve(name);
-        SnapshotRunner.Options o = new SnapshotRunner.Options();
-        o.outdir = dir;
-        o.schemas = List.of(SCHEMA);
-        o.hashes = true;
-        o.catalog = false;
-        new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
-        return dir;
+        return snapshot(name, false);
     }
 
     private Path contentSnapshot(String name, String yaml, boolean content, String... tables) throws Exception {
@@ -208,6 +208,7 @@ public class SnapshotRunnerDbTest {
         o.schemas = List.of(SCHEMA);
         o.hashes = true;
         o.rows = true;
+        o.catalog = catalog;
         o.referencesContent = content;
         if (tables.length > 0) {
             o.tables = java.util.Arrays.stream(tables).map(x -> SCHEMA + "." + x).collect(java.util.stream.Collectors.toList());
@@ -238,6 +239,10 @@ public class SnapshotRunnerDbTest {
                 "CREATE TABLE " + SCHEMA + ".chi (cid integer PRIMARY KEY, psg_id integer REFERENCES " + SCHEMA + ".par (psg_id), tag text)",
                 "INSERT INTO " + SCHEMA + ".par VALUES (1,'alpha'),(2,'beta')",
                 "INSERT INTO " + SCHEMA + ".chi VALUES (1,1,'x'),(2,2,'y')");
+        // without --catalog the foreign key psg_id -> par is not a reference: content mode leaves it an id
+        Path nocat = contentSnapshot("nocat", null, true);
+        assertFalse(read(nocat.resolve("rules.tsv")).contains(SCHEMA + ".chi\tpsg_id\tresolved"));
+        catalog = true;   // with --catalog the foreign key is the reference
         Path c1 = contentSnapshot("c1", null, true);
         Path i1 = contentSnapshot("i1", null, false);
         // the same content, ids swapped
@@ -320,6 +325,7 @@ public class SnapshotRunnerDbTest {
 
     @Test
     public void aCycleOrTheDepthLimitLeavesTheReferenceAnIdAndSaysSo() throws Exception {
+        catalog = true;   // the cycle is made of foreign keys
         exec("CREATE TABLE " + SCHEMA + ".a (id integer PRIMARY KEY, b_id integer, v text)",
                 "CREATE TABLE " + SCHEMA + ".b (id integer PRIMARY KEY, a_id integer, w text)",
                 "ALTER TABLE " + SCHEMA + ".a ADD FOREIGN KEY (b_id) REFERENCES " + SCHEMA + ".b (id)",
@@ -331,6 +337,7 @@ public class SnapshotRunnerDbTest {
 
     @Test
     public void explicitReferencesCanBeTurnedOffForcedAndMustPointAtAUniqueKey() throws Exception {
+        catalog = true;   // some of the references here are foreign keys
         exec("CREATE TABLE " + SCHEMA + ".par (code text PRIMARY KEY, name text)", "CREATE TABLE " + SCHEMA + ".nokey (code text, name text)",
                 "CREATE TABLE " + SCHEMA + ".chi (cid integer PRIMARY KEY, code text REFERENCES " + SCHEMA + ".par (code), other text)",
                 "INSERT INTO " + SCHEMA + ".par VALUES ('c1','one')", "INSERT INTO " + SCHEMA + ".chi VALUES (1,'c1','o')");
