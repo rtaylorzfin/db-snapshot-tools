@@ -26,6 +26,20 @@ import java.util.regex.Pattern;
 final class References {
     static final int DEFAULT_DEPTH = 3;
     static final String DANGLING = "dangling";
+
+    /** --reference-depth N: a non-negative number of hops (0 follows no reference). */
+    static int parseDepth(String s) {
+        int n;
+        try {
+            n = Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            throw new UsageException("--reference-depth: not a number: " + s);
+        }
+        if (n < 0) {
+            throw new UsageException("--reference-depth: must be 0 or more (0 follows no reference), not " + n);
+        }
+        return n;
+    }
     private static final Pattern IDENT = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     private final Connection conn;
@@ -48,6 +62,8 @@ final class References {
         final String table;
         final String key;
         final String why;
+        /** The parent's effective signature (set when its CTE is planned): what its hash depends on, recursively. */
+        String sig;
 
         Target(String table, String key, String why) {
             this.table = table;
@@ -67,7 +83,26 @@ final class References {
         String keepsReason = "";
         List<String> allTypes = new ArrayList<>();
 
+        /** What this reference's hash depends on in the targets: each target's signature, recursively. */
+        String refSig() {
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, Target> e : resolves.entrySet()) {
+                sb.append(e.getKey()).append(':').append(e.getValue().table).append('.').append(e.getValue().key)
+                        .append('{').append(e.getValue().sig).append('}');
+            }
+            return sb.toString();
+        }
+
         String describe() {
+            String text = describeTargets();
+            if (resolves.values().stream().anyMatch(t -> t.sig == null)) {
+                return text;
+            }
+            // the child's hash also depends on the parent's rules: a change there must show as a rules difference here
+            return text + "; parent rules " + ChurnColumns.sha256(refSig().getBytes(java.nio.charset.StandardCharsets.UTF_8)).substring(0, 12);
+        }
+
+        private String describeTargets() {
             StringBuilder sb = new StringBuilder();
             if (resolver == null) {
                 Target t = resolves.get("");
@@ -129,6 +164,13 @@ final class References {
                 if (!IDENT.matcher(id).matches()) {
                     throw new UsageException("resolver " + r.name + ": '" + id + "' is not a plain column name");
                 }
+            }
+            try (PreparedStatement ps = conn.prepareStatement("SELECT substring('' from ?)")) {
+                ps.setString(1, r.pattern);
+                ps.execute();
+            } catch (SQLException e) {
+                throw new UsageException("resolver " + r.name + ": pattern '" + r.pattern + "' is not a valid PostgreSQL regular expression: "
+                        + e.getMessage().split("\n")[0].replaceFirst("^ERROR:\\s*", ""));
             }
             m = new LinkedHashMap<>();
             String lookupSchema = r.lookup.substring(0, r.lookup.indexOf('.'));
@@ -236,6 +278,7 @@ final class References {
     static final class Ctx {
         final LinkedHashMap<String, String> ctes = new LinkedHashMap<>();
         final Map<String, String> byTarget = new HashMap<>();
+        final Map<String, String> sigs = new HashMap<>();
         int n;
 
         String with() {
@@ -254,13 +297,14 @@ final class References {
 
     Plan plan(ChurnRules.TableColumns tc, String alias, int depth, Deque<String> chain, Ctx ctx) throws SQLException {
         Plan p = new Plan();
-        boolean allowed = true;
-        if (depth > maxDepth) {
-            allowed = false;
-        }
+        // --reference-depth N means N hops: the table at depth N is hashed, but its own references stay ids
+        boolean allowed = depth < maxDepth;
         List<Ref> refs = allowed ? refsFor(tc) : new ArrayList<>();
-        if (!allowed) {
-            notes.add("depth limit " + maxDepth + " reached at " + tc.fqn() + ": its references stay ids");
+        if (!allowed && hasReferenceColumns(tc)) {
+            String note = "depth limit " + maxDepth + " reached at " + tc.fqn() + ": its references stay ids";
+            if (!notes.contains(note)) {
+                notes.add(note);
+            }
         }
         Map<String, Ref> byCol = new HashMap<>();
         for (Ref r : refs) {
@@ -296,7 +340,7 @@ final class References {
                 p.danglingSql.put(c.name, "SELECT count(*) FROM " + SnapshotRunner.quoteTable(tc.fqn()) + " " + alias + " LEFT JOIN " + cte + " " + ja
                         + " ON " + ja + ".k = " + plain + " WHERE " + plain + " IS NOT NULL AND " + ja + ".k IS NULL");
             } else {
-                String typeOf = "substring(" + plain + " from '" + r.pattern.replace("'", "''") + "')";
+                String typeOf = "substring(" + plain + "::text from '" + r.pattern.replace("'", "''") + "')";
                 cs.append("CASE ").append(typeOf);
                 StringBuilder danglingWhere = new StringBuilder();
                 StringBuilder dj = new StringBuilder();
@@ -304,14 +348,14 @@ final class References {
                     String cte = cte(e.getValue(), depth, chain, ctx, tc);
                     String ja = alias + "_r" + (++jn);
                     String lit = "'" + e.getKey().replace("'", "''") + "'";
-                    p.joins.add("LEFT JOIN " + cte + " " + ja + " ON " + typeOf + " = " + lit + " AND " + ja + ".k = " + plain);
+                    p.joins.add("LEFT JOIN " + cte + " " + ja + " ON " + typeOf + " = " + lit + " AND " + ja + ".k::text = " + plain + "::text");
                     dj.append("LEFT JOIN ").append(cte).append(' ').append(ja).append(" ON ").append(typeOf).append(" = ").append(lit)
-                            .append(" AND ").append(ja).append(".k = ").append(plain).append(' ');
+                            .append(" AND ").append(ja).append(".k::text = ").append(plain).append("::text ");
                     cs.append(" WHEN ").append(lit).append(" THEN COALESCE(").append(ja).append(".h, '").append(DANGLING).append("')");
                     danglingWhere.append(danglingWhere.length() > 0 ? " OR " : "").append('(').append(typeOf).append(" = ").append(lit)
                             .append(" AND ").append(ja).append(".k IS NULL)");
                 }
-                cs.append(" ELSE ").append(plain).append(" END");
+                cs.append(" ELSE ").append(plain).append("::text END");
                 p.danglingSql.put(c.name, "SELECT count(*) FROM " + SnapshotRunner.quoteTable(tc.fqn()) + " " + alias + " " + dj + "WHERE " + danglingWhere);
                 StringBuilder known = new StringBuilder();
                 for (String t : r.allTypes) {
@@ -325,11 +369,41 @@ final class References {
         return p;
     }
 
+    /** What a reference to this table hashes: its key when it declares one, else its contributing columns, recursively. */
+    private static String signature(ChurnRules.TableColumns parent, Plan pp) {
+        List<String> cols = parent.key.isEmpty() ? pp.contributing : parent.key;
+        StringBuilder sb = new StringBuilder(parent.key.isEmpty() ? "cols(" : "key(");
+        for (String c : cols) {
+            sb.append(c);
+            for (Ref r : pp.refs) {
+                if (r.column.equals(c)) {
+                    sb.append("=>").append(r.refSig());
+                }
+            }
+            sb.append(';');
+        }
+        return sb.append(')').toString();
+    }
+
+    private boolean hasReferenceColumns(ChurnRules.TableColumns tc) {
+        for (ChurnRules.ColumnInfo c : tc.columns) {
+            ChurnRules.RefSpec spec = rules.declaredReference(tc.fqn(), c.name);
+            if (spec != null ? !spec.resolve.equals("never") : c.catalogReferences != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The CTE {@code SELECT key AS k, <parent real hash> AS h FROM parent}, created once per statement. */
     private String cte(Target t, int depth, Deque<String> chain, Ctx ctx, ChurnRules.TableColumns child) throws SQLException {
-        String memo = t.table + "|" + t.key;
+        // the plan of the parent depends on how deep it is reached and on which tables are above it (cycles),
+        // so two paths share a CTE only when both are the same
+        java.util.TreeSet<String> above = new java.util.TreeSet<>(chain);
+        String memo = t.table + "|" + t.key + "|" + (depth + 1) + "|" + above;
         String name = ctx.byTarget.get(memo);
         if (name != null) {
+            t.sig = ctx.sigs.get(memo);
             return name;
         }
         ChurnRules.TableColumns parent = base(t.table);
@@ -362,6 +436,8 @@ final class References {
             }
             hash = row.append(")::text)").toString();
         }
+        t.sig = signature(parent, pp);
+        ctx.sigs.put(memo, t.sig);
         name = "ref_" + (++ctx.n);
         ctx.ctes.put(name, "SELECT p." + SnapshotRunner.ident(t.key) + " AS k, " + hash + " AS h FROM " + SnapshotRunner.quoteTable(t.table) + " p "
                 + String.join(" ", pp.joins));

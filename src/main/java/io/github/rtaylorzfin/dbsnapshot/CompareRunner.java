@@ -234,7 +234,10 @@ public class CompareRunner {
             if (perTable && r.notCompared.isEmpty()) {
                 r.key = aRules.header.getOrDefault("key." + k, "");
             }
-            r.status = b == null ? "added" : a == null ? "removed" : !b.contentHash.equals(a.contentHash) ? "changed" : "unchanged";
+            // raw content equal but real hash different happens with --references=content: the row is the same
+            // but what it points at changed
+            r.status = b == null ? "added" : a == null ? "removed"
+                    : !b.contentHash.equals(a.contentHash) || r.realStatus.equals("changed") ? "changed" : "unchanged";
             if (churn) {
                 fillChurn(r);
                 if (rowsPossible && !r.status.equals("unchanged") && r.realStatus.equals("changed")) {
@@ -413,6 +416,11 @@ public class CompareRunner {
         return SortedMerge.countDifferences(open(bf), open(af));
     }
 
+    /** The hash files the real hash is in: real.md5 when both snapshots have it (excluded columns or resolved references), else md5. */
+    private String realExt(String fqn) {
+        return bothExist(fqn, "real.md5") ? "real.md5" : "md5";
+    }
+
     private boolean bothExist(String fqn, String ext) {
         return Files.isRegularFile(before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext))
                 && Files.isRegularFile(after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext));
@@ -466,8 +474,7 @@ public class CompareRunner {
             r.ambiguous = k.ambiguousGroups;
             return;
         }
-        boolean noExcl = r.excluded == null || r.excluded.isEmpty();
-        String ext = noExcl ? "md5" : "real.md5";
+        String ext = realExt(fqn);
         if (r.realStatus.equals("changed") && bothExist(fqn, ext)) {
             long[] c = SortedMerge.classify(open(before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)),
                     open(after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext)));
@@ -491,13 +498,13 @@ public class CompareRunner {
                 if (r.realStatus.equals("unchanged")) {
                     r.realAdded = 0L;
                     r.realRemoved = 0L;
-                } else if (r.realStatus.equals("changed") && noExcl) {
-                    r.realAdded = r.rowsAdded;
-                    r.realRemoved = r.rowsRemoved;
                 } else if (r.realStatus.equals("changed") && bothExist(fqn, "real.md5")) {
                     long[] d = diff(fqn, "real.md5");
                     r.realAdded = d[0];
                     r.realRemoved = d[1];
+                } else if (r.realStatus.equals("changed") && noExcl) {
+                    r.realAdded = r.rowsAdded;
+                    r.realRemoved = r.rowsRemoved;
                 }
                 break;
             }
@@ -524,7 +531,7 @@ public class CompareRunner {
     /** Rows whose real hash is on one side only. A table on one side only counts the other side as empty. */
     private void writeChangedRows(Row r, Path rowsOut) throws IOException {
         String fqn = r.schema + "." + r.table;
-        String ext = (r.excluded == null || r.excluded.isEmpty()) ? "md5" : "real.md5";
+        String ext = realExt(fqn);
         Path bh = before.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         Path ah = after.resolve(SnapshotRunner.HASHES).resolve(fqn + "." + ext);
         Path brows = before.resolve(SnapshotRunner.ROWS).resolve(fqn + ".rows.tsv");

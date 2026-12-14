@@ -69,7 +69,7 @@ public final class RulesCli {
                     if (a.has("across-databases")) {
                         throw new UsageException("--references=content excludes --across-databases");
                     }
-                    int depth = a.get("reference-depth") == null ? References.DEFAULT_DEPTH : Integer.parseInt(a.get("reference-depth"));
+                    int depth = a.get("reference-depth") == null ? References.DEFAULT_DEPTH : References.parseDepth(a.get("reference-depth"));
                     References refs = new References(c, rules, depth);
                     for (ChurnRules.TableColumns t : tables.values()) {
                         References.Plan p = refs.plan(t, "snap_row", 0, new java.util.ArrayDeque<>(List.of(t.fqn())), new References.Ctx());
@@ -97,7 +97,7 @@ public final class RulesCli {
                         out.println(t.schema + "|" + t.table + "|" + t.excludedList() + "|" + t.meaningfulList());
                     }
                 } else if (format.equals("registry")) {
-                    out.print(registryYaml(tables));
+                    out.print(registryYaml(tables, rules));
                 } else {
                     table(tables, out);
                 }
@@ -147,33 +147,91 @@ public final class RulesCli {
         out.println(n + " columns");
     }
 
+    private static final java.util.Set<String> YAML_WORDS = java.util.Set.of("true", "false", "null", "yes", "no", "on", "off", "y", "n", "~");
+
+    /** A YAML scalar that loads back as exactly this string: bare when plain, else single-quoted. */
+    static String yamlScalar(String s) {
+        if (s.matches("[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*)*") && !YAML_WORDS.contains(s.toLowerCase())) {
+            return s;
+        }
+        return "'" + s.replace("'", "''") + "'";
+    }
+
+    private static String yamlList(List<String> l) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < l.size(); i++) {
+            sb.append(i > 0 ? ", " : "").append(yamlScalar(l.get(i)));
+        }
+        return sb.append(']').toString();
+    }
+
     /**
-     * A YAML rules file that freezes the effective rules: per table, {@code exclude} for what is excluded
-     * though the name rules alone would hash it, and {@code include} for what is hashed though the name
-     * rules alone would exclude it. Loaded with {@code --no-catalog} it gives the same result.
+     * A YAML rules file that freezes the effective rules: per table {@code exclude} for what is excluded
+     * though the name rules alone would hash it (this includes what the catalog layer excluded), {@code include}
+     * for what is hashed though the name rules (or the catalog layer) would exclude it, plus the {@code same-db}
+     * columns, the {@code key}, the {@code references} (declared and, with the catalog, foreign keys) and the
+     * {@code resolvers} they use. Loaded, with or without {@code --catalog}, it gives the same rules.
      */
-    static String registryYaml(Map<String, ChurnRules.TableColumns> tables) {
-        StringBuilder sb = new StringBuilder("# The effective rules, exported by 'rules --format registry'. Use with --no-catalog.\n\nversion: 1\ntables:\n");
+    static String registryYaml(Map<String, ChurnRules.TableColumns> tables, ChurnRules rules) {
+        StringBuilder sb = new StringBuilder("# The effective rules, exported by 'rules --format registry'.\n\nversion: 1\n");
+        if (!rules.resolvers().isEmpty()) {
+            sb.append("resolvers:\n");
+            for (ChurnRules.Resolver r : rules.resolvers().values()) {
+                sb.append("  ").append(yamlScalar(r.name)).append(":\n")
+                        .append("    lookup: ").append(yamlScalar(r.lookup)).append('\n')
+                        .append("    pattern: ").append(yamlScalar(r.pattern)).append('\n')
+                        .append("    key: ").append(yamlScalar(r.key)).append('\n')
+                        .append("    table: ").append(yamlScalar(r.table)).append('\n')
+                        .append("    column: ").append(yamlScalar(r.column)).append('\n');
+            }
+        }
+        sb.append("tables:\n");
         for (ChurnRules.TableColumns t : tables.values()) {
             List<String> ex = new ArrayList<>();
             List<String> in = new ArrayList<>();
+            List<String> sameDb = new ArrayList<>();
+            List<String> refs = new ArrayList<>();
             for (ChurnRules.ColumnInfo c : t.columns) {
                 boolean byName = ChurnRules.nameRules(c.name, c.type, c.solePk).churn;
-                if (c.excluded && !byName) {
+                if (ChurnRules.SAME_DB.equals(rules.directive(t.fqn(), c.name))) {
+                    sameDb.add(c.name);
+                } else if (c.excluded && !byName) {
                     ex.add(c.name);
-                } else if (!c.excluded && byName) {
+                } else if (!c.excluded && (byName || (rules.catalog() && c.generated))) {
                     in.add(c.name);
                 }
+                ChurnRules.RefSpec spec = rules.declaredReference(t.fqn(), c.name);
+                String ref = null;
+                if (spec != null) {
+                    String target = spec.via != null ? "{via: " + yamlScalar(spec.via) + (spec.resolve.equals("auto") ? "" : ", resolve: " + spec.resolve) + "}"
+                            : spec.resolve.equals("auto") ? yamlScalar(spec.target) : "{to: " + yamlScalar(spec.target) + ", resolve: " + spec.resolve + "}";
+                    ref = target;
+                } else if (c.catalogReferences != null) {
+                    ref = yamlScalar(c.catalogReferences);
+                }
+                if (ref != null) {
+                    refs.add("      " + yamlScalar(c.name) + ": " + ref + "\n");
+                }
             }
-            if (ex.isEmpty() && in.isEmpty()) {
+            if (ex.isEmpty() && in.isEmpty() && sameDb.isEmpty() && refs.isEmpty() && t.key.isEmpty()) {
                 continue;
             }
-            sb.append("  ").append(t.fqn()).append(":\n");
+            sb.append("  ").append(yamlScalar(t.fqn())).append(":\n");
+            if (!t.key.isEmpty()) {
+                sb.append("    key: ").append(yamlList(t.key)).append('\n');
+            }
             if (!ex.isEmpty()) {
-                sb.append("    exclude: [").append(String.join(", ", ex)).append("]\n");
+                sb.append("    exclude: ").append(yamlList(ex)).append('\n');
             }
             if (!in.isEmpty()) {
-                sb.append("    include: [").append(String.join(", ", in)).append("]\n");
+                sb.append("    include: ").append(yamlList(in)).append('\n');
+            }
+            if (!sameDb.isEmpty()) {
+                sb.append("    same-db: ").append(yamlList(sameDb)).append('\n');
+            }
+            if (!refs.isEmpty()) {
+                sb.append("    references:\n");
+                refs.forEach(sb::append);
             }
         }
         return sb.toString();

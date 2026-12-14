@@ -351,8 +351,31 @@ public class ChurnRules {
             } catch (java.util.regex.PatternSyntaxException e) {
                 throw error(source, t.getValueNode(), "resolver " + name + ": bad pattern: " + e.getDescription());
             }
+            // the pattern runs in PostgreSQL, not Java: refuse the Java-only syntax PostgreSQL would reject
+            String javaOnly = javaOnlySyntax(f.get("pattern"));
+            if (javaOnly != null) {
+                throw error(source, t.getValueNode(), "resolver " + name + ": pattern uses " + javaOnly + ", which is Java syntax; the pattern runs as a PostgreSQL regular expression");
+            }
             rules.resolvers.put(name, new Resolver(name, f.get("lookup"), f.get("pattern"), f.get("key"), f.get("table"), f.get("column")));
         }
+    }
+
+    /** Names the first thing in a regex that Java accepts and PostgreSQL does not (the database check is the final word). */
+    static String javaOnlySyntax(String pattern) {
+        java.util.regex.Matcher m = Pattern.compile("\\\\.|\\(\\?<[A-Za-z]|[*+?}]\\+").matcher(pattern);
+        while (m.find()) {
+            String g = m.group();
+            if (g.startsWith("\\")) {
+                if ("pPhHRXQEGzZ".indexOf(g.charAt(1)) >= 0) {
+                    return "the escape " + g;
+                }
+            } else if (g.startsWith("(?<")) {
+                return "a named group (" + g + "...)";
+            } else {
+                return "the possessive quantifier " + g;
+            }
+        }
+        return null;
     }
 
     private static MappingNode mapping(Node n, String source, String what) {

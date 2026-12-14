@@ -117,7 +117,7 @@ public class SnapshotRunner {
             }
             if (a.get("reference-depth") != null) {
                 try {
-                    o.referenceDepth = Integer.parseInt(a.get("reference-depth"));
+                    o.referenceDepth = References.parseDepth(a.get("reference-depth"));
                 } catch (NumberFormatException e) {
                     throw new UsageException("--reference-depth: not a number: " + a.get("reference-depth"));
                 }
@@ -522,8 +522,9 @@ public class SnapshotRunner {
                         extraHeader.append('\t').append(r.column).append("__ref_hash");
                     }
                     os.write(((header == null ? "" : header) + extraHeader + "\n").getBytes(StandardCharsets.UTF_8));
-                    cm.copyOut("COPY (" + with + "SELECT * FROM (SELECT " + realExpr + " AS rk, snap_row.*" + extraCols + " FROM " + q + " snap_row" + joins
-                            + ") s ORDER BY rk COLLATE \"C\") TO STDOUT", os);
+                    // ordered by the expression itself, not by an alias a table column could share
+                    cm.copyOut("COPY (" + with + "SELECT " + realExpr + ", snap_row.*" + extraCols + " FROM " + q + " snap_row" + joins
+                            + " ORDER BY " + realExpr + " COLLATE \"C\") TO STDOUT", os);
                 }
             }
         }

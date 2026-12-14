@@ -314,4 +314,16 @@ public class ChurnRulesTest {
         assertEquals(java.util.List.of("dblink_linked_recid", "dblink_acc_num", "dblink_fdbcont_zdb_id"), zfin.keyOf("public.db_link"));
         assertEquals(java.util.List.of("recattrib_data_zdb_id", "recattrib_source_zdb_id", "recattrib_source_type"), zfin.keyOf("public.record_attribution"));
     }
+
+    @Test
+    public void aResolverPatternWithJavaOnlySyntaxIsRefusedAtLoad() throws Exception {
+        for (String[] c : new String[][]{{"(?<t>[A-Z]+)", "a named group"}, {"\\p{Lu}+", "the escape \\p"}, {"[A-Z]*+", "the possessive quantifier *+"}}) {
+            String yaml = "version: 1\nresolvers:\n  r:\n    lookup: public.l\n    pattern: '" + c[0] + "'\n    key: k\n    table: t\n    column: c\n";
+            String m = error(yaml);
+            assertTrue(c[0] + ": " + m, m.contains("which is Java syntax") && m.contains(c[1]));
+        }
+        assertNull(ChurnRules.javaOnlySyntax("^ZDB-([A-Z]+)-"));
+        assertNull(ChurnRules.javaOnlySyntax("\\d+\\+"));   // an escaped plus is not a possessive quantifier
+        assertNull(ChurnRules.javaOnlySyntax("(?<=a)b"));       // lookbehind is PostgreSQL syntax too
+    }
 }

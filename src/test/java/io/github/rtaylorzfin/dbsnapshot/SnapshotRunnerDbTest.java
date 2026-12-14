@@ -17,6 +17,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.Assert.*;
 
@@ -65,6 +66,8 @@ public class SnapshotRunnerDbTest {
 
     /** Set by a test that wants the catalog layer (--catalog); off by default, as in the tool. */
     private boolean catalog;
+    /** --reference-depth for the content snapshots of a test. */
+    private int depth = References.DEFAULT_DEPTH;
 
     private Path snapshot(String name, boolean rows) throws Exception {
         Path dir = tmp.getRoot().toPath().resolve(name);
@@ -209,6 +212,7 @@ public class SnapshotRunnerDbTest {
         o.hashes = true;
         o.rows = true;
         o.catalog = catalog;
+        o.referenceDepth = depth;
         o.referencesContent = content;
         if (tables.length > 0) {
             o.tables = java.util.Arrays.stream(tables).map(x -> SCHEMA + "." + x).collect(java.util.stream.Collectors.toList());
@@ -300,6 +304,170 @@ public class SnapshotRunnerDbTest {
         assertTrue(refs, refs.contains("\t1\t1\t" + SCHEMA + ".dbl\n"));
         // GENE stays a plain id: its key is not churn
         assertFalse(refs.contains(SCHEMA + ".gene.gene_zdb_id"));
+    }
+
+    private static String chainRules() {
+        StringBuilder y = new StringBuilder("version: 1\ntables:\n");
+        for (int i = 0; i < 3; i++) {
+            y.append("  ").append(SCHEMA).append(".t").append(i).append(":\n    references:\n      next_id: ").append(SCHEMA).append(".t").append(i + 1).append(".id\n");
+        }
+        return y.toString();
+    }
+
+    private void chainTables() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".t3 (id integer PRIMARY KEY, v text)");
+        for (int i = 2; i >= 0; i--) {
+            exec("CREATE TABLE " + SCHEMA + ".t" + i + " (id integer PRIMARY KEY, next_id integer, v text)");
+        }
+        for (int i = 0; i < 4; i++) {
+            exec("INSERT INTO " + SCHEMA + ".t" + i + (i < 3 ? " VALUES (1,1,'v" + i + "')" : " VALUES (1,'v3')"));
+        }
+    }
+
+    /** --reference-depth N follows N hops: table t0 sees t1..tN, and 0 follows nothing. */
+    @Test
+    public void referenceDepthIsTheNumberOfHopsAndNegativeIsRefused() throws Exception {
+        chainTables();
+        for (int d = 0; d <= 3; d++) {
+            depth = d;
+            Path before = contentSnapshot("d" + d + "b", chainRules(), true, "t0", "t1", "t2", "t3");
+            for (int hop = 1; hop <= 3; hop++) {
+                exec("UPDATE " + SCHEMA + ".t" + hop + " SET v = v || 'x'");
+                Path after = contentSnapshot("d" + d + "a" + hop, chainRules(), true, "t0", "t1", "t2", "t3");
+                String v = verdict(before, after, "dv" + d + hop);
+                assertEquals("depth " + d + ", change " + hop + " hop(s) away: " + v, hop <= d, v.contains(SCHEMA + ".t0 "));
+                exec("UPDATE " + SCHEMA + ".t" + hop + " SET v = left(v, length(v) - 1)");
+            }
+        }
+        for (String bad : new String[]{"-1", "x"}) {
+            try {
+                References.parseDepth(bad);
+                fail(bad);
+            } catch (UsageException e) {
+                assertTrue(e.getMessage(), e.getMessage().startsWith("--reference-depth: "));
+            }
+        }
+        assertEquals(0, References.parseDepth("0"));
+    }
+
+    /** A parent reached at the depth limit through one column must not be reused, pruned, for another column. */
+    @Test
+    public void aSharedParentIsPlannedPerPathSoColumnOrderCannotChangeAHash() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".r (id integer PRIMARY KEY, v text)",
+                "CREATE TABLE " + SCHEMA + ".p (id integer PRIMARY KEY, r_id integer, w text)",
+                "CREATE TABLE " + SCHEMA + ".q (id integer PRIMARY KEY, p_id integer, z text)",
+                "CREATE TABLE " + SCHEMA + ".ta (id integer PRIMARY KEY, a_id integer, b_id integer, t text)",
+                "CREATE TABLE " + SCHEMA + ".tb (id integer PRIMARY KEY, b_id integer, a_id integer, t text)",
+                "INSERT INTO " + SCHEMA + ".r VALUES (1,'r1')", "INSERT INTO " + SCHEMA + ".p VALUES (1,1,'p')", "INSERT INTO " + SCHEMA + ".q VALUES (1,1,'q')",
+                "INSERT INTO " + SCHEMA + ".ta VALUES (1,1,1,'t')", "INSERT INTO " + SCHEMA + ".tb VALUES (1,1,1,'t')");
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".p:\n    references:\n      r_id: " + SCHEMA + ".r.id\n"
+                + "  " + SCHEMA + ".q:\n    references:\n      p_id: " + SCHEMA + ".p.id\n"
+                + "  " + SCHEMA + ".ta:\n    references:\n      a_id: " + SCHEMA + ".q.id\n      b_id: " + SCHEMA + ".p.id\n"
+                + "  " + SCHEMA + ".tb:\n    references:\n      a_id: " + SCHEMA + ".q.id\n      b_id: " + SCHEMA + ".p.id\n";
+        depth = 2;   // ta.b_id -> p (hop 1) -> r (hop 2); ta.a_id -> q (hop 1) -> p (hop 2, so p's own reference stays an id)
+        Path before = contentSnapshot("memo-b", rules, true, "ta", "tb");
+        exec("UPDATE " + SCHEMA + ".r SET v = 'changed'");
+        Path after = contentSnapshot("memo-a", rules, true, "ta", "tb");
+        String v = verdict(before, after, "memo-o");
+        // r is two hops from both tables through b_id, whichever column the planner meets first
+        assertTrue(v, v.contains(SCHEMA + ".ta (") && v.contains(SCHEMA + ".tb ("));
+    }
+
+    @Test
+    public void aColumnNamedLikeTheInternalSortAliasDoesNotBreakContentRows() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".par2 (id integer PRIMARY KEY, name text)",
+                "CREATE TABLE " + SCHEMA + ".rk (rk text, ref_id integer, rh text, kh text)",
+                "INSERT INTO " + SCHEMA + ".par2 VALUES (1,'a')", "INSERT INTO " + SCHEMA + ".rk VALUES ('x',1,'y','z')");
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".rk:\n    references:\n      ref_id: " + SCHEMA + ".par2.id\n";
+        Path s = contentSnapshot("rk", rules, true, "rk", "par2");
+        assertTrue(read(s.resolve("rows/" + SCHEMA + ".rk.rows.tsv")).startsWith("real_hash\trk\tref_id\trh\tkh\tref_id__ref_hash\n"));
+    }
+
+    @Test
+    public void aResolverWorksOnANonTextColumnAndItsPatternIsCheckedByPostgreSQL() throws Exception {
+        objTables();
+        exec("CREATE TABLE " + SCHEMA + ".rint (pk integer PRIMARY KEY, ref integer)", "INSERT INTO " + SCHEMA + ".rint VALUES (1,7),(2,NULL)");
+        exec("INSERT INTO " + SCHEMA + ".dbl VALUES ('ZDB-DBLINK-1','L1','NM_1',10,'load 1')");
+        String rules = OBJ_RULES + "  " + SCHEMA + ".rint:\n    references:\n      ref: {via: obj}\n";
+        Path s = contentSnapshot("rint", rules, true, "rint", "dbl", "gene", "otype");
+        assertTrue(read(s.resolve("references.tsv")), read(s.resolve("references.tsv")).contains(SCHEMA + ".rint\tref\trules file\t"));
+        assertTrue(read(s.resolve("references.tsv")).contains("\t0\t1\t" + SCHEMA + ".dbl\n"));   // the integer 7 is unmatched, NULL is neither
+        // Java accepts an atomic group; PostgreSQL does not, and the message names the resolver and the pattern
+        try {
+            contentSnapshot("badpat", rules.replace("'^ZDB-([A-Z]+)-'", "'(?>ZDB)-([A-Z]+)-'"), true, "rint", "dbl", "gene", "otype");
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("resolver obj: pattern '(?>ZDB)-([A-Z]+)-' is not a valid PostgreSQL regular expression"));
+        }
+    }
+
+    private ChurnRules loadYaml(String yaml, boolean catalogLayer) throws Exception {
+        return ChurnRules.parse(new java.io.StringReader(yaml), "frozen.yaml").catalog(catalogLayer);
+    }
+
+    private static String columnsOf(Map<String, ChurnRules.TableColumns> tables, ChurnRules rules) {
+        StringBuilder sb = new StringBuilder();
+        for (ChurnRules.TableColumns t : tables.values()) {
+            sb.append(t.fqn()).append(" key=").append(t.key).append(" excluded=").append(t.excluded).append('\n');
+            for (ChurnRules.ColumnInfo c : t.columns) {
+                ChurnRules.RefSpec r = rules.declaredReference(t.fqn(), c.name);
+                sb.append("  ").append(c.name).append(" ").append(c.excluded).append(" dir=").append("same-db".equals(rules.directive(t.fqn(), c.name)) ? "same-db" : "-")
+                        .append(" ref=").append(c.references == null && r == null ? "" : r == null ? c.references : r.target + "|" + r.via + "|" + r.resolve).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** rules --format registry must freeze everything: same-db, key, references, resolvers, odd column names. */
+    @Test
+    public void theExportedRulesLoadBackAsTheSameRulesEvenWithOddNames() throws Exception {
+        objTables();
+        exec("CREATE TABLE " + SCHEMA + ".rt (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \"a:b\" integer, \"#x\" text, \"true\" text, \"it's\" text,"
+                + " grp integer, gen integer GENERATED ALWAYS AS IDENTITY, kept_id integer, ref integer, tag text, made timestamp)");
+        String rules = "version: 1\nresolvers:\n  obj:\n    lookup: " + SCHEMA + ".otype\n    pattern: '^ZDB-([A-Z]+)-'\n    key: t\n    table: home\n    column: col\n"
+                + "tables:\n  " + SCHEMA + ".rt:\n    key: ['#x', tag]\n    exclude: ['a:b', \"it's\"]\n    include: [kept_id]\n    same-db: [grp]\n"
+                + "    references:\n      ref: {via: obj, resolve: always}\n      tag: {to: " + SCHEMA + ".dbl.linked, resolve: never}\n"
+                + "  " + SCHEMA + ".ra:\n    references:\n      data_zdb_id: {via: obj}\n";
+        Path reg = tmp.getRoot().toPath().resolve("orig.yaml");
+        Files.write(reg, rules.getBytes(StandardCharsets.UTF_8));
+        for (boolean cat : new boolean[]{true, false}) {
+            String[] args = cat ? new String[]{"--catalog", "--registry", reg.toString(), "--format", "registry", SCHEMA + ".rt", SCHEMA + ".ra"}
+                    : new String[]{"--registry", reg.toString(), "--format", "registry", SCHEMA + ".rt", SCHEMA + ".ra"};
+            String yaml = rulesOutput(args);
+            for (boolean loadCatalog : new boolean[]{true, false}) {
+                ChurnRules original = loadYaml(rules, cat);
+                ChurnRules frozen = loadYaml(yaml, loadCatalog && cat);
+                Map<String, ChurnRules.TableColumns> a = ChurnColumns.resolve(conn, List.of(), List.of(SCHEMA + ".rt", SCHEMA + ".ra"), original);
+                Map<String, ChurnRules.TableColumns> b = ChurnColumns.resolve(conn, List.of(), List.of(SCHEMA + ".rt", SCHEMA + ".ra"), frozen);
+                assertEquals("catalog " + cat + ", loaded with catalog " + loadCatalog + "\n" + yaml, columnsOf(a, original), columnsOf(b, frozen));
+                assertEquals(original.resolvers().keySet(), frozen.resolvers().keySet());
+                assertEquals(original.resolver("obj").pattern, frozen.resolver("obj").pattern);
+            }
+        }
+        // and the quoting itself
+        assertEquals("'a:b'", RulesCli.yamlScalar("a:b"));
+        assertEquals("'#x'", RulesCli.yamlScalar("#x"));
+        assertEquals("'true'", RulesCli.yamlScalar("true"));
+        assertEquals("'it''s'", RulesCli.yamlScalar("it's"));
+        assertEquals("plain_name", RulesCli.yamlScalar("plain_name"));
+    }
+
+    /** A change of the parent's rules changes every child hash, so the child is not compared either. */
+    @Test
+    public void aChangeInTheParentsRulesMakesTheChildNotComparedToo() throws Exception {
+        chainTables();
+        String rules = "version: 1\ntables:\n  " + SCHEMA + ".t0:\n    references:\n      next_id: " + SCHEMA + ".t1.id\n";
+        String parentRulesChanged = rules + "  " + SCHEMA + ".t1:\n    exclude: [v]\n";
+        depth = 1;
+        Path before = contentSnapshot("pr-b", rules, true, "t0", "t1");
+        Path after = contentSnapshot("pr-a", parentRulesChanged, true, "t0", "t1");
+        String v = verdict(before, after, "pr-o");
+        assertTrue(v, v.contains("not compared (rules differ) in 1 table"));
+        assertTrue(v, v.contains(SCHEMA + ".t0 (rules differ: next_id is resolved -> "));
+        assertTrue(v, v.contains("parent rules"));
+        // the same rules in both: the child is compared
+        Path same = contentSnapshot("pr-s", rules, true, "t0", "t1");
+        assertTrue(verdict(before, same, "pr-o2"), verdict(before, same, "pr-o3").contains("VERDICT: no content added or lost"));
     }
 
     /** The db_link + record_attribution case: a re-numbered link is unchanged, a lost attribution and a changed link are found. */
