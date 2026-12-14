@@ -135,19 +135,30 @@ The real hash leaves out columns that change on every load without meaning anyth
 - a single-column integer primary key, whatever its name.
 
 With no `--registry` only these automatic rules apply, which keeps the tool generic. A rules file
-adds table-specific lines (whitespace-separated, `#` comments):
+adds table-specific rules. A rules file is YAML (`#` comments):
 
+```yaml
+version: 1
+tables:
+  public.t:
+    exclude: [load_name, batch]   # churn the automatic rules miss
+    include: [other_id]           # a meaningful integer *_id the rules would drop
+    same-db: [ptfs_psg_id]        # include, but exclude with --across-databases
 ```
-public.t  exclude  load_name,batch   # churn the automatic rules miss
-public.t  include  other_id          # a meaningful integer *_id the rules would drop
-public.t  same-db  ptfs_psg_id       # include, but exclude with --across-databases
-```
+
+Parsing is strict. An unknown key or rule type, a `version` other than 1, a tab, a duplicate key, a
+single value where a list belongs, or a column named under two rule types is an error that names the
+file and line, for example `rules.yaml:5: unknown rule type 'exlcude' for public.t (expected exclude,
+include or same-db)`. Nothing is guessed. **The old whitespace-separated TSV format is not read any
+more** (since 0.2.0; only ZFIN's bundled file ever used it): a `.tsv` file is refused with a pointer
+here.
 
 `--registry FILE` reads a file; `--registry zfin` is ZFIN's own rules, bundled in the jar for
-convenience (`src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.tsv`). Changing
+convenience (`src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml`). Changing
 the bundled rules means a new release of this tool; to use different rules, pass a file. Each
 snapshot records which rules it used (name and SHA-256 of their contents) in `registry.txt`, and
-`compare` refuses a mismatch.
+`compare` refuses a mismatch. The SHA is that of the YAML file, so snapshots taken with 0.1.x
+(a TSV file's SHA) are refused against 0.2.0 ones: retake the older side.
 
 ## Comparing two different databases (`--across-databases`)
 

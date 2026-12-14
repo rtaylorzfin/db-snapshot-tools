@@ -2,6 +2,7 @@
 
 Status: proposal, not built. Facts below are from ZFIN's database on a dev stack.
 Companion: [design-catalog-rules.md](design-catalog-rules.md) (catalog-derived rules, per-table comparison).
+Rules files are YAML since 0.2.0; examples here use that format.
 
 ## Problem
 
@@ -24,14 +25,20 @@ reference is replaced by its parent's hash only when the referencing column is *
 column that today the auto rules exclude, or a `same-db` column), so text ZDB ids keep hashing as
 themselves and the cost stays on a handful of columns.
 
-**Undeclared references, from the registry.** `genotype_figure_fast_search` has foreign keys for
-fig, morph, fish and geno but none for `gffs_psg_id` / `gffs_pg_id`. A new line type declares one:
+**Undeclared references, from the rules file.** `genotype_figure_fast_search` has foreign keys for
+fig, morph, fish and geno but none for `gffs_psg_id` / `gffs_pg_id`. A new rule type, `references`,
+declares one (rules files are YAML, see the README):
 
-```
-public.genotype_figure_fast_search  references  gffs_psg_id  phenotype_observation_generated.psg_id
+```yaml
+tables:
+  public.genotype_figure_fast_search:
+    references:
+      gffs_psg_id: public.phenotype_observation_generated.psg_id
+      gffs_pg_id: public.phenotype_source_generated.pg_id
 ```
 
-(the same shape could carry a second column after a space; a declared line wins over the catalog).
+A declared reference wins over the catalog's. The strict parser reads `references` only once this is
+built; until then it is an "unknown rule type" error like any other.
 
 **Surrogate keys from the catalog** replace some of the auto rules' name guessing (`id`, `*_id`):
 a column is a generated surrogate when `pg_attribute.attidentity <> ''` (identity column) or its
@@ -56,6 +63,150 @@ hash would cover the statement and, through it, its source. Needed safeguards:
 - **Dangling** id (no parent row; possible without a declared key, or while a load is in flight): hashes
   as a fixed marker string, `dangling`, never as the id. The snapshot counts them per column and prints
   the count, because a dangling id is itself something a QA person wants to know.
+
+### Direct references, in SQL
+
+A direct reference is `column: schema.table.key_column`. The tool hashes the target with *the target
+table's own rules* (its churn columns left out, its own references replaced in turn) and puts that
+hash where the id was. For `gffs_psg_id` the generated query is a CTE of parent hashes and a left join:
+
+```sql
+WITH ref_psg AS (
+  SELECT psg_id AS k,
+         md5(ROW(psg_term_zdb_id, psg_mrkr_zdb_id, /* ... the target's meaningful columns ... */)::text) AS h
+  FROM public.phenotype_observation_generated
+)
+SELECT t.*,
+       md5(ROW(t.gffs_geno_zdb_id, t.gffs_fig_zdb_id, /* ... the child's meaningful columns ... */
+               CASE WHEN t.gffs_psg_id IS NULL THEN NULL
+                    ELSE COALESCE(ref_psg.h, 'dangling') END)::text) AS real_hash
+FROM public.genotype_figure_fast_search t
+LEFT JOIN ref_psg ON ref_psg.k = t.gffs_psg_id
+```
+
+- **NULL** stays NULL, distinct from any hash.
+- **Dangling**: no parent row, so the join gives NULL and the id is not NULL; it hashes as the fixed
+  string `dangling`, never as the id, and the snapshot counts these per column.
+- The target column must be unique (a primary key or unique index, checked in `pg_index`); otherwise
+  the join would multiply child rows, and the tool refuses with the column named.
+- Two parent rows with identical meaningful content hash the same, so children pointing at either
+  count as the same; the multiset comparison keeps the counts right.
+
+### References through a lookup table (`resolvers`)
+
+Some ZFIN columns hold a ZDB id of *any* object type: `record_attribution.recattrib_data_zdb_id` and
+`zdb_active_data.zactvd_zdb_id` can name a gene, a publication, a db_link, and so on (72 types occur in
+`record_attribution`; `zdb_object_type` lists 124). There is no one target table. The type is in the id
+itself (`ZDB-DBLINK-...`), and `zdb_object_type` says which table and column hold that type's ids. A
+named resolver describes this once, at the top level of the rules file, and a reference uses it with
+`via`:
+
+```yaml
+resolvers:
+  zfin-object:
+    lookup: public.zdb_object_type      # the table that maps a type to its home table and key column
+    pattern: '^ZDB-([A-Z]+)-'           # the first group of the id is the type
+    key: zobjtype_name                  # lookup column holding the type
+    table: zobjtype_home_table          # lookup column holding the home table
+    column: zobjtype_home_zdb_id_column # lookup column holding the home table's key column
+
+tables:
+  public.record_attribution:
+    references:
+      recattrib_data_zdb_id: {via: zfin-object}
+  public.zdb_active_data:
+    references:
+      zactvd_zdb_id: {via: zfin-object}
+```
+
+At snapshot time the tool reads the lookup table once into a map `type -> (table, key column)`
+(checking that every table and column named exists and is a plain identifier), then generates **one
+left join per type that qualifies** (next section). For DBLINK, which is the only type that qualifies
+in ZFIN today:
+
+```sql
+WITH ref_dblink AS (
+  SELECT dblink_zdb_id AS k,
+         md5(ROW(dblink_linked_recid, dblink_acc_num, /* ... db_link's meaningful columns; its
+                  dblink_zdb_id and dblink_info are excluded by its own rules ... */)::text) AS h
+  FROM public.db_link
+)
+SELECT md5(ROW(t.recattrib_pub_zdb_id, /* ... the other meaningful columns ... */
+               CASE substring(t.recattrib_data_zdb_id from '^ZDB-([A-Z]+)-')
+                    WHEN 'DBLINK' THEN COALESCE(ref_dblink.h, 'dangling')
+                    ELSE t.recattrib_data_zdb_id            -- types that do not qualify stay plain ids
+               END)::text) AS real_hash
+FROM public.record_attribution t
+LEFT JOIN ref_dblink ON ref_dblink.k = t.recattrib_data_zdb_id
+```
+
+An id that does not match the pattern, or whose type is not in the lookup, hashes as itself and is
+counted ("unmatched"); on this stack 7,679 of `record_attribution`'s 4.16 M rows do not match the
+pattern. A type that qualifies but has no parent row is `dangling`, as above (none on this stack:
+every DBLINK id in `record_attribution` exists in `db_link`).
+
+### Resolve only when the target's key churns
+
+Replacing every id by its target's hash would be 72 joins on a 4 M-row table for no gain: a GENE's
+`ZDB-GENE-...` id is the same in every load, and is already what identifies the gene. A reference is
+resolved only when **the target table's rules exclude the key column**: that is when the id is
+re-created by each load and so cannot be compared. `db_link` excludes `dblink_zdb_id`
+(`registries/zfin.yaml`), so DBLINK qualifies; GENE (`marker.mrkr_zdb_id`) and PUB
+(`publication.zdb_id`) do not, and stay plain ids. The decision uses the effective rules, so a change
+to a table's rules (or, later, the catalog rules) changes what is resolved, and the snapshot records
+the resolved set with its rules.
+
+An optional per-reference override, for when the default is wrong:
+
+```yaml
+      recattrib_data_zdb_id: {via: zfin-object, resolve: never}    # always keep the plain id
+      zactvd_zdb_id:         {via: zfin-object, resolve: always}   # resolve every type, even stable keys
+```
+
+`resolve: always | never | auto`; `auto` (the default) is the rule above.
+
+### What `rules` shows
+
+For a resolved reference the listing says so, and why, so a surprising hash can be traced:
+
+```
+public.record_attribution
+  recattrib_data_zdb_id  reference via zfin-object; resolves DBLINK (key churns: db_link.dblink_zdb_id excluded)
+```
+
+and, when types do not qualify: `... ; keeps GENE, PUB and 69 more as ids (key stable)`. A direct
+reference reads `reference -> public.phenotype_observation_generated.psg_id; resolved`.
+
+### Cost on ZFIN's sizes (this stack)
+
+`record_attribution` has 4,161,782 rows and `zdb_active_data` 7,033,236; `db_link` 1,270,825.
+
+| type in `record_attribution.recattrib_data_zdb_id` | rows |
+|---|---|
+| DBLINK | 1,235,209 |
+| GENE | 400,991 |
+| ALT | 256,834 |
+| MRKRGOEV | 256,756 |
+| MREL | 222,561 |
+| FIG | 211,377 |
+| XPAT | 203,585 |
+| ... 65 more types | |
+
+and in `zdb_active_data.zactvd_zdb_id`: DBLINK 1,270,825, CUR 965,625, DALIAS 844,632, TERMREL
+586,205, TERM 315,798, MRKRGOEV 256,756, NOMEN 237,699, MREL 235,411, and so on.
+
+- **Default (`auto`)**: only DBLINK qualifies, so one join per table: a hash of 1.27 M `db_link` rows
+  (the same rows its own snapshot already reads) joined to 1.24 M rows of `record_attribution` and
+  1.27 M of `zdb_active_data`. A hash join of that size is seconds to a few tens of seconds, plus an
+  md5 per parent row. The children are already read and sorted today. Not measured; to be measured.
+- **`resolve: always`**: 72 (and for `zdb_active_data` more) CTEs and joins on multi-million-row
+  tables, each parent table hashed in full: the big ones are `marker`, `term`, `fish`, `genotype`.
+  Expect a multiple of the default and a much larger plan; that is why it is an override and not
+  the default.
+- **A decision to make.** `record_attribution`'s and `zdb_active_data`'s hashes then depend on
+  `db_link`'s *content*. A legitimate change to a db_link row (a corrected accession) shows as a
+  change in every row that points at it, in two more tables: the "explained by referenced rows"
+  reporting in section 5 is needed for this to be readable. Weigh that before building it.
 
 ## 3. Mode
 

@@ -21,7 +21,7 @@ Roles: `hashed`, `excluded`, `reference`. A reference is also hashed or excluded
 mode (as its layer 1-3 result says), and replaced by the parent's real hash in `--references=content`
 mode, when it would otherwise be excluded (see the other design). The *source* is a string such as
 `name rule: date/time`, `catalog: identity column`, `catalog: default nextval()`,
-`catalog: FK -> phenotype_observation_generated(psg_id)`, `registry line 7: same-db`.
+`catalog: FK -> phenotype_observation_generated(psg_id)`, `rules file line 7: same-db`.
 
 **What the catalog does and does not add, measured on ZFIN:**
 
@@ -38,18 +38,19 @@ mode, when it would otherwise be excluded (see the other design). The *source* i
   guesses (the `etfs_xpatres_pk_id`, `eg_acc_num` kind), and are where the registry earns its place.
 - No multi-column FKs, no partitioned tables, one inheritance link, 12 views in `public`.
 
-### What `zfin.tsv` becomes, line by line
+### What `zfin.yaml` becomes, line by line
 
 | Today's line | Why it exists | Id mode (default) | Content mode |
 |---|---|---|---|
-| `sequence_feature_chromosome_location_generated include sfclg_fdb_db_id` | FK to the static lookup `foreign_db`, so the id is stable | **stays**: stability is not derivable | **goes**: a declared FK, replaced by `foreign_db`'s content |
-| `pheno_term_fast_search same-db ptfs_psg_id` | stable within one database only | **stays** (needed for `--across-databases`) | **goes**: declared FK `ptfs_psg_id -> phenotype_observation_generated(psg_id)`, replaced by the statement's content |
-| `expression_term_fast_search include etfs_xpatres_pk_id` | curated, so stable; **no FK declared** | **stays** | stays, or becomes `references etfs_xpatres_pk_id expression_result2.xpatres_pk_id` |
-| `entrez_gene include eg_acc_num` | the sole integer PK is a natural key (NCBI Gene ID) | **stays**: a natural key is not derivable | stays |
-| (none) `genotype_figure_fast_search` | `gffs_psg_id`, `gffs_pg_id` are excluded by the name rule and have no FK | none | **two new lines**: `references gffs_psg_id phenotype_observation_generated.psg_id` and `references gffs_pg_id phenotype_source_generated.pg_id` |
+| `sequence_feature_chromosome_location_generated: include: [sfclg_fdb_db_id]` | FK to the static lookup `foreign_db`, so the id is stable | **stays**: stability is not derivable | **goes**: a declared FK, replaced by `foreign_db`'s content |
+| `pheno_term_fast_search: same-db: [ptfs_psg_id]` | stable within one database only | **stays** (needed for `--across-databases`) | **goes**: declared FK `ptfs_psg_id -> phenotype_observation_generated(psg_id)`, replaced by the statement's content |
+| `expression_term_fast_search: include: [etfs_xpatres_pk_id]` | curated, so stable; **no FK declared** | **stays** | stays, or becomes `references etfs_xpatres_pk_id expression_result2.xpatres_pk_id` |
+| `entrez_gene: include: [eg_acc_num]` | the sole integer PK is a natural key (NCBI Gene ID) | **stays**: a natural key is not derivable | stays |
+| (none) `genotype_figure_fast_search` | `gffs_psg_id`, `gffs_pg_id` are excluded by the name rule and have no FK | none | **a new entry** with `references: {gffs_psg_id: public.phenotype_observation_generated.psg_id, gffs_pg_id: public.phenotype_source_generated.pg_id}` |
 
-Honest summary: ZFIN's file does **not** shrink much. In id mode it is unchanged; in content mode two lines
-go and two come in. What remains is exactly what the catalog cannot know: stability, natural keys and
+Honest summary: ZFIN's file does **not** shrink much. In id mode it is unchanged; in content mode two entries
+go and one comes in (`gffs`, two references). `db_link` (0.2.0) is a fourth kind: its two excluded
+text columns are load noise no catalog can know. What remains is exactly what the catalog cannot know: stability, natural keys and
 undeclared references. The gains are elsewhere: the file stops needing a line each time a FK is added;
 the name guesses become checkable (section 2); and another database needs no ZFIN-style file at all.
 
@@ -60,15 +61,15 @@ A new subcommand, the successor of `churn-columns`. It connects, derives, and pr
 ```
 public.pheno_term_fast_search
   ptfs_pk_id         excluded   catalog: default nextval()
-  ptfs_psg_id        reference  catalog: FK -> phenotype_observation_generated(psg_id); hashed as id (registry line 7: same-db)
+  ptfs_psg_id        reference  catalog: FK -> phenotype_observation_generated(psg_id); hashed as id (rules file line 7: same-db)
   ptfs_created_date  excluded   name rule: date/time
   ptfs_tag           hashed
 ```
 
 - `rules [--tables ...] [--schemas ...] [--registry SPEC] [--references=id|content] [--across-databases]
   [--no-catalog]`: the same settings as `snapshot`, so what it prints is what a snapshot would use.
-- `--format registry` writes the effective rules as a registry file (`exclude` / `include` /
-  `references` lines), so a set of rules can be frozen if someone needs to (a reproducible old run, or
+- `--format registry` writes the effective rules as a YAML rules file (`exclude` / `include` /
+  `references` entries), so a set of rules can be frozen if someone needs to (a reproducible old run, or
   a database where the catalog is unreadable). A by-product, not the workflow.
 - `--check` (small, useful): lists the 88-style cases, integer `*_id` columns that are neither generated
   nor foreign keys, for the maintainer to confirm with a registry line.
@@ -88,11 +89,11 @@ say so in the message).
 
 Catalog-derived rules depend on the database: a PR that adds a foreign key or an identity column derives
 different rules than its base, and that is a finding in itself. So a snapshot keeps the rules, not just
-the registry's hash. New file `rules.tsv` in the snapshot directory (tab-separated, one line per column):
+the registry's hash. New file `rules.tsv` in the snapshot directory (a machine-written snapshot file, not a rules file; tab-separated, one line per column):
 
 ```
 schema.table    column    role        source                                           target
-public.ptfs     ptfs_psg_id  reference  catalog: FK; id (registry line 7: same-db)       public.phenotype_observation_generated.psg_id
+public.ptfs     ptfs_psg_id  reference  catalog: FK; id (rules file line 7: same-db)       public.phenotype_observation_generated.psg_id
 ```
 
 plus a header with `catalog=on|off`, `references=id|content`, `mode`, the registry name and SHA-256.
