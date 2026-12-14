@@ -67,6 +67,7 @@ Writes under `--outdir` (created with parents; there is no default location):
 summary.csv                       one row per table: row count, content hash, excluded columns, real hash
 mode.txt                          same-db or across-databases (see below)
 registry.txt                      the rules used: name, origin, SHA-256 of the rules, same-db columns left out
+rules.tsv                         the rules each column had: role, the rule that decided it, foreign key (see `rules`)
 rules.yaml                        a copy of the rules file used, byte for byte (a one-line comment with no --registry)
 hashes/<schema>.<table>.md5       sorted per-row hashes                      (--with-hashes)
 hashes/<schema>.<table>.real.md5  same, over the meaningful columns          (tables with churn columns)
@@ -82,6 +83,7 @@ rows/<schema>.<table>.rows.tsv    every row, keyed by its real hash          (--
 | `--with-hashes` | also write the per-row hashes (needed for exact row counts and the verdict) |
 | `--with-rows` | also write every table's rows; implies `--with-hashes` `[ROWS=1]` |
 | `--force` | replace an existing snapshot in `--outdir` (otherwise an existing `summary.csv` is refused) |
+| `--no-catalog` | do not read generated (identity / nextval) columns from the catalog; only the name rules and the rules file decide (the 0.2.0 behaviour) |
 | `--registry SPEC` | churn column rules: a file, or a bundled name such as [`zfin`](https://github.com/rtaylorzfin/db-snapshot-tools/blob/main/src/main/resources/io/github/rtaylorzfin/dbsnapshot/registries/zfin.yaml) (see `registries`, below; default: none) `[REGISTRY]` |
 | `--across-databases` | see "Comparing two different databases" |
 | `--db`, `--host`, `--user`, `--jdbc-url` | the connection `[DBNAME, PGHOST, PGUSER]` |
@@ -114,11 +116,26 @@ The verdict is information, not a test: the exit status is 0 whatever it finds. 
 `--expect-no-content-change` the exit status is 1 when content was added or lost, or could not be
 determined (for example, snapshots without hashes). Duplicate copies alone do not count.
 
-### `churn-columns`
+### `rules`
 
-`churn-columns [--registry SPEC] [--across-databases] [--schemas ...] [schema.table ...]` prints
-`schema|table|excluded_cols|meaningful_cols` per table: what the real hash leaves out. Use it to
-check the rules before a long snapshot.
+`rules [--registry SPEC] [--across-databases] [--no-catalog] [--schemas ...] [--format F] [--check] [schema.table ...]`
+shows, for each column, whether the real hash counts it and which rule decided:
+
+```
+public.pheno_term_fast_search
+  ptfs_pk_id                 excluded  name rule: integer id
+  ptfs_term_zdb_id           hashed    reference -> public.term.term_zdb_id; hashed as id (default: hashed)
+  ptfs_created_date          excluded  name rule: date/time
+  ptfs_psg_id                hashed    reference -> public.phenotype_observation_generated.psg_id; hashed as id (rules file: same-db (...))
+```
+
+The layers are the name rules, then the database catalog (identity and `nextval()` columns are generated
+surrogates and are excluded; single-column foreign keys are marked as references), then the rules file,
+each overriding the one before. `--format registry` prints a YAML rules file that freezes the effective
+rules (use it with `--no-catalog`); `--format pipe` prints `schema|table|excluded|meaningful`; `--check`
+lists the integer id columns excluded only by their name, the guesses a rules file may need to correct.
+Use it to check the rules before a long snapshot. `churn-columns` is the deprecated name of
+`rules --format pipe`.
 
 ### Exit status and output permissions
 
@@ -218,11 +235,6 @@ understand; hashing by reference removes a flag but makes "why does this row dif
 explain, because the hash depends on another table. A design is in
 [docs/design-hash-referenced-row.md](docs/design-hash-referenced-row.md); the code has one seam for
 it (`ColumnSql`).
-
-**Rules derived from the catalog.** Read identity / `nextval` columns and foreign keys from the PostgreSQL
-catalog at each snapshot instead of guessing from names, keep the registry for what cannot be derived,
-add a `rules` command that shows where each rule came from, and compare table by table when the rules
-differ. See [docs/design-catalog-rules.md](docs/design-catalog-rules.md).
 
 **Natural keys.** Declare a `key:` per table (the columns that say *which* row it is), so that a row
 whose other columns changed is one **update** that names the column (`dblink_length: 1200 -> 1350`),

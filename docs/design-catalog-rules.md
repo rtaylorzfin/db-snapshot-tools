@@ -1,6 +1,6 @@
 # Design: rules derived from the catalog, at snapshot time
 
-Status: proposal, not built. A companion to
+Status: **built in 0.3.0** (the `rules` command, `--no-catalog`, `rules.tsv`, table-by-table comparison). Decisions made while building are in "As built" at the end. A companion to
 [design-hash-referenced-row.md](design-hash-referenced-row.md), which it builds on (references,
 `--references=content`). Facts are from ZFIN's database on a dev stack.
 
@@ -161,3 +161,34 @@ foreign key changes the rules of one table, not of 566.
 2. Record `rules.tsv` in snapshots; per-table signatures in `compare`; the "not compared" wording and
    `--expect-no-content-change` behaviour; the SHA no longer refuses (fallback for old snapshots).
 3. `--no-catalog`, then `--references=content` on top (the other design).
+
+## As built (0.3.0)
+
+- **Layers and sources:** `ChurnRules.decide` applies the name rules, then the catalog (identity columns and
+  `nextval()` defaults, read in the same query as the columns), then the rules file. The source string is
+  `name rule: date/time | integer id | sole integer primary key`, `catalog: identity column | default
+  nextval()`, `rules file: exclude | include | same-db (...)` or `default: hashed`. A generated column that a
+  name rule already excludes keeps the name rule's source, so ZFIN's 241 `nextval` columns read as before.
+- **Identity on ZFIN, proved:** `rules --format pipe` over all 566 tables is identical with the catalog on and
+  off, so in ZFIN the catalog changes no excluded set and no hash. It matters for databases whose generated
+  keys are named otherwise (`serial_no`); there it excludes them, and `--no-catalog` gives the 0.2.0 result.
+- **Foreign keys** (single-column) mark a column as a reference and are listed by `rules`; in `--references=id`
+  mode (the only mode so far) they change nothing. Composite foreign keys are not read yet.
+- **`rules`:** `--format table|registry|pipe`, `--check`. `--format registry` writes YAML with `exclude`
+  entries for columns excluded though the name rules would hash them and `include` entries for the
+  reverse; loaded with `--no-catalog` it reproduces the effective rules. `--check` lists the integer
+  `*_id` columns excluded only by name (90 on this stack, the design said 88; the count moves with the data).
+  `churn-columns` forwards to `rules --format pipe` and prints a deprecation line on stderr.
+- **`rules.tsv`** (header: `catalog`, `registry`, `registry_sha256`, `mode`; then `table column role source
+  references`). `registry.txt` gains `catalog=on|off`.
+- **Signature:** a table's rules signature is its column/role list (hashed or excluded). A reference target is
+  *not* part of it while only `--references=id` exists, because then it cannot change a hash. (The design
+  put it in; doing so would make every table that gains a foreign key "not compared" for no reason. When
+  `--references=content` lands it enters the signature.)
+- **Compare:** a registry-SHA difference no longer refuses when both snapshots have `rules.tsv`; it prints the
+  line "The rules files differ ... a table whose rules differ is not compared". A table whose signature differs
+  and whose raw content differs is **not compared**: `comparison.csv` has a new last column `not_compared` with
+  the reason, the verdict says `not compared (rules differ) in N tables: t (rules differ: c is hashed in
+  before, excluded in after)`, and `--expect-no-content-change` exits 1. A table whose raw content is identical
+  is unchanged whatever its rules. Still refused for the whole comparison: mode, and the `catalog` setting.
+  Snapshots without `rules.tsv` (0.1/0.2) keep the old whole-registry check.

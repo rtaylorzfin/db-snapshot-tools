@@ -26,6 +26,8 @@ public final class SnapshotCli {
             "  --registry SPEC    churn column rules: a file, or a bundled name such as 'zfin' (default: none,",
             "                     the automatic rules only). 'registries' lists the bundled ones and",
             "                     'registries show zfin' prints one. A copy is kept as rules.yaml  [REGISTRY]",
+            "  --no-catalog       do not read generated (identity / nextval) columns from the database",
+            "                     catalog; only the name rules and the rules file decide (as before 0.3)",
             "  --across-databases leave out ids that differ between independent loads (registry 'same-db'",
             "                     lines); use when the other snapshot is from another database",
             "  --db NAME          database (default: from JDBC_URL, see --jdbc-url)         [DBNAME]",
@@ -39,7 +41,7 @@ public final class SnapshotCli {
         return new CliArgs.Spec()
                 .value("outdir", "OUTDIR").value("tables", "TABLES").value("schemas", "SCHEMAS")
                 .value("exclude", "EXCLUDE").bool("with-hashes", null).bool("with-rows", "ROWS")
-                .bool("force", null).bool("across-databases", null).value("registry", "REGISTRY").value("db", "DBNAME")
+                .bool("force", null).bool("across-databases", null).bool("no-catalog", null).value("registry", "REGISTRY").value("db", "DBNAME")
                 .value("host", "PGHOST").value("user", "PGUSER").value("jdbc-url", null)
                 .bool("help", null);
     }

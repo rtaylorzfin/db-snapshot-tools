@@ -223,20 +223,94 @@ public class ChurnRules {
         return directives.get(schemaTable + "|" + column);
     }
 
+    /** Whether the PostgreSQL catalog is consulted for generated (identity / nextval) columns; default on. */
+    private boolean catalog = true;
+
+    public ChurnRules catalog(boolean on) {
+        this.catalog = on;
+        return this;
+    }
+
+    public boolean catalog() {
+        return catalog;
+    }
+
+    /** A column's verdict: churn or meaningful, and the rule that decided it. */
+    public static final class Decision {
+        public final boolean churn;
+        public final String source;
+
+        Decision(boolean churn, String source) {
+            this.churn = churn;
+            this.source = source;
+        }
+    }
+
     /** Is this column churn? {@code type} is the {@code format_type} text. */
     public boolean isChurn(String schemaTable, String column, String type, boolean solePrimaryKey) {
+        return decide(schemaTable, column, type, solePrimaryKey, null).churn;
+    }
+
+    /** The name rules only (no catalog, no rules file): used to say what a rules file adds. */
+    public static Decision nameRules(String column, String type, boolean solePrimaryKey) {
         boolean isInt = INT_TYPE.matcher(type).matches();
-        boolean ex = TIME_TYPE.matcher(type).matches()
-                || (isInt && ID_NAME.matcher(column).find())
-                || (isInt && solePrimaryKey);
-        String d = directive(schemaTable, column);
-        if (EXCLUDE.equals(d) || (SAME_DB.equals(d) && acrossDatabases)) {
-            ex = true;
+        if (TIME_TYPE.matcher(type).matches()) {
+            return new Decision(true, "name rule: date/time");
         }
-        if (INCLUDE.equals(d) || (SAME_DB.equals(d) && !acrossDatabases)) {
-            ex = false;
+        if (isInt && ID_NAME.matcher(column).find()) {
+            return new Decision(true, "name rule: integer id");
         }
-        return ex;
+        if (isInt && solePrimaryKey) {
+            return new Decision(true, "name rule: sole integer primary key");
+        }
+        return new Decision(false, "default: hashed");
+    }
+
+    /**
+     * The layers in order: name rules, then the catalog ({@code generated} is "identity" or
+     * "default nextval()" for a column the database generates, else null), then the rules file.
+     */
+    public Decision decide(String schemaTable, String column, String type, boolean solePrimaryKey, String generated) {
+        Decision d = nameRules(column, type, solePrimaryKey);
+        if (catalog && generated != null) {
+            d = new Decision(true, d.churn ? d.source : "catalog: " + generated);
+        }
+        String r = directive(schemaTable, column);
+        if (EXCLUDE.equals(r)) {
+            d = new Decision(true, "rules file: exclude");
+        } else if (SAME_DB.equals(r)) {
+            d = new Decision(acrossDatabases, "rules file: same-db (" + (acrossDatabases ? "excluded across databases" : "included within one database") + ")");
+        } else if (INCLUDE.equals(r)) {
+            d = new Decision(false, "rules file: include");
+        }
+        return d;
+    }
+
+    /** One column of a table with its role: hashed or excluded, the rule that decided, and the foreign key it carries, if any. */
+    public static final class ColumnInfo {
+        public final String name;
+        public final String type;
+        public final boolean excluded;
+        public final String source;
+        /** "schema.table.column" this single-column foreign key points at, or null. */
+        public final String references;
+        public final boolean generated;
+        /** The sole column of an integer primary key (what the name rules need to know). */
+        public final boolean solePk;
+
+        public ColumnInfo(String name, String type, boolean excluded, String source, String references, boolean generated, boolean solePk) {
+            this.solePk = solePk;
+            this.name = name;
+            this.type = type;
+            this.excluded = excluded;
+            this.source = source;
+            this.references = references;
+            this.generated = generated;
+        }
+
+        public String role() {
+            return excluded ? "excluded" : "hashed";
+        }
     }
 
     /** One table's columns, split into churn and meaningful, in attnum order. */
@@ -245,6 +319,8 @@ public class ChurnRules {
         public final String table;
         public final List<String> excluded = new ArrayList<>();
         public final List<String> meaningful = new ArrayList<>();
+        /** Every column in attnum order, with its role and source. */
+        public final List<ColumnInfo> columns = new ArrayList<>();
 
         public TableColumns(String schema, String table) {
             this.schema = schema;

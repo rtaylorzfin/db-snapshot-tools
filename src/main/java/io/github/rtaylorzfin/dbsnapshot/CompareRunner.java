@@ -35,7 +35,7 @@ public class CompareRunner {
     public static final String COMPARISON = "comparison.csv";
     static final String CHURN_HEADER = "schema_name,table_name,before_count,after_count,delta,rows_added,rows_removed,"
             + "real_rows_added,real_rows_removed,excluded_cols,status,"
-            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without";
+            + "dup_copies_removed,content_lost,dup_copies_added,content_added,judged_without,not_compared";
     static final String COUNTS_HEADER = "schema_name,table_name,before_count,after_count,delta,real_status,excluded_cols,status";
 
     /** One line of summary.csv. */
@@ -62,6 +62,8 @@ public class CompareRunner {
         Long dupRemoved, lostRemoved, dupAdded, newAdded;
         /** Columns left out of the comparison only because of --across-databases (registry same-db lines); "" if none. */
         String judgedWithout = "";
+        /** Why this table was not compared (its rules differ between the snapshots), or "". */
+        String notCompared = "";
 
         long total() {
             if (realAdded != null) {
@@ -149,7 +151,19 @@ public class CompareRunner {
         }
         String[] bReg = SnapshotRunner.readRegistry(before);
         String[] aReg = SnapshotRunner.readRegistry(after);
-        if ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1]))) {
+        RulesFile bRules = RulesFile.read(before);
+        RulesFile aRules = RulesFile.read(after);
+        boolean perTable = bRules != null && aRules != null;
+        if (perTable) {
+            String bc = bRules.header.getOrDefault("catalog", "on");
+            String ac = aRules.header.getOrDefault("catalog", "on");
+            if (!bc.equals(ac)) {
+                throw new UsageException("the snapshots differ in whether the database catalog was read (before: catalog " + bc
+                        + ", after: catalog " + ac + "), which changes how every table is read, so they cannot be compared."
+                        + " Retake one of them with the same --no-catalog setting.");
+            }
+        }
+        if (!perTable && ((bReg == null) != (aReg == null) || (bReg != null && !bReg[1].equals(aReg[1])))) {
             throw new UsageException("the snapshots were taken with different rules (before: " + describe(bReg)
                     + ", after: " + describe(aReg) + "), so their real hashes leave out different columns and cannot be compared."
                     + " Each snapshot keeps the rules it used: diff " + rulesFile(before) + " " + rulesFile(after)
@@ -157,6 +171,10 @@ public class CompareRunner {
         }
         out.println("Rules (before): " + rulesLine(bReg));
         out.println("Rules (after):  " + rulesLine(aReg));
+        if (perTable && bReg != null && aReg != null && !bReg[1].equals(aReg[1])) {
+            out.println("The rules files differ (" + rulesFile(before) + " and " + rulesFile(after)
+                    + "): a table whose rules differ is not compared; the others are.");
+        }
         Map<String, String> sameDb = SnapshotRunner.readSameDbLeftOut(after);
         sameDb.putAll(SnapshotRunner.readSameDbLeftOut(before));
         out.println("Churn mode: " + bMode + (bMode.equals(SnapshotRunner.MODE_ACROSS_DATABASES)
@@ -193,6 +211,12 @@ public class CompareRunner {
             } else {
                 r.realStatus = b.realHash.equals(a.realHash) ? "unchanged" : "changed";
             }
+            if (perTable && b != null && a != null) {
+                String why = RulesFile.difference(bRules, aRules, k);
+                if (why != null) {
+                    r.notCompared = why;
+                }
+            }
             r.status = b == null ? "added" : a == null ? "removed" : !b.contentHash.equals(a.contentHash) ? "changed" : "unchanged";
             if (churn) {
                 fillChurn(r);
@@ -217,7 +241,7 @@ public class CompareRunner {
                 if (churn) {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.rowsAdded, r.rowsRemoved,
                             r.realAdded, r.realRemoved, r.excluded, r.status,
-                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout);
+                            r.dupRemoved, r.lostRemoved, r.dupAdded, r.newAdded, r.judgedWithout, r.notCompared);
                 } else {
                     w.printRecord(r.schema, r.table, r.before, r.after, r.delta, r.realStatus, r.excluded, r.status);
                 }
@@ -248,6 +272,7 @@ public class CompareRunner {
         static Verdict of(List<Row> rows, boolean churn) {
             List<String> changed = new ArrayList<>();
             List<String> unknown = new ArrayList<>();
+            List<String> notCompared = new ArrayList<>();
             List<String> dupRemoved = new ArrayList<>();
             List<String> dupAdded = new ArrayList<>();
             long dupRemovedTotal = 0;
@@ -262,7 +287,9 @@ public class CompareRunner {
                 if (!r.judgedWithout.isEmpty()) {
                     anyJudged = true;
                 }
-                if (!churn) {
+                if (!r.notCompared.isEmpty() && churn) {
+                    notCompared.add(fqn + " (" + r.notCompared + ")");
+                } else if (!churn) {
                     unknown.add(fqn);
                 } else if (r.newAdded == null) {
                     unknown.add(fqn);
@@ -289,7 +316,7 @@ public class CompareRunner {
                         + unknown.size() + " of " + total + " tables differ: " + list(unknown));
             }
             StringBuilder sb = new StringBuilder("VERDICT: ");
-            if (changed.isEmpty() && unknown.isEmpty()) {
+            if (changed.isEmpty() && unknown.isEmpty() && notCompared.isEmpty()) {
                 sb.append(anyJudged ? "no content added or lost at the level compared" : "no content added or lost");
                 if (dupRemovedTotal > 0) {
                     sb.append(String.format(java.util.Locale.US, "; %,d duplicate %s removed (%s)", dupRemovedTotal, dupRemovedTotal == 1 ? "copy" : "copies", list(dupRemoved)));
@@ -305,6 +332,10 @@ public class CompareRunner {
             if (!unknown.isEmpty()) {
                 sb.append(changed.isEmpty() ? "" : "; ").append("could not be determined for ").append(unknown.size())
                         .append(unknown.size() == 1 ? " table: " : " tables: ").append(list(unknown));
+            }
+            if (!notCompared.isEmpty()) {
+                sb.append(changed.isEmpty() && unknown.isEmpty() ? "" : "; ").append("not compared (rules differ) in ").append(notCompared.size())
+                        .append(notCompared.size() == 1 ? " table: " : " tables: ").append(list(notCompared));
             }
             return new Verdict(true, sb.toString());
         }

@@ -229,4 +229,32 @@ public class ChurnRulesTest {
         assertEquals("ROW(lookup(public.t.a),lookup(public.t.b))", SnapshotRunner.rowExpr("public.t", java.util.List.of("a", "b"),
                 (table, col) -> "lookup(" + table + "." + col + ")"));
     }
+
+    @Test
+    public void everyDecisionNamesTheRuleThatMadeIt() throws Exception {
+        ChurnRules r = rules("  public.t:\n    exclude: [load]\n    include: [kept_id]\n    same-db: [grp]\n");
+        assertEquals("name rule: date/time", r.decide("public.t", "d", "date", false, null).source);
+        assertEquals("name rule: integer id", r.decide("public.t", "x_id", "integer", false, null).source);
+        assertEquals("name rule: sole integer primary key", r.decide("public.t", "n", "integer", true, null).source);
+        assertEquals("default: hashed", r.decide("public.t", "name", "text", false, null).source);
+        assertEquals("rules file: exclude", r.decide("public.t", "load", "text", false, null).source);
+        assertEquals("rules file: include", r.decide("public.t", "kept_id", "integer", false, null).source);
+        assertTrue(r.decide("public.t", "grp", "text", false, null).source.startsWith("rules file: same-db (included within one database"));
+        assertTrue(r.acrossDatabases(true).decide("public.t", "grp", "text", false, null).churn);
+    }
+
+    @Test
+    public void theCatalogExcludesGeneratedColumnsTheNamesMiss() throws Exception {
+        ChurnRules r = rules("");
+        ChurnRules.Decision d = r.decide("public.t", "serial_no", "integer", false, "identity column");
+        assertTrue(d.churn);
+        assertEquals("catalog: identity column", d.source);
+        // a name rule that already caught it keeps its own source, so ZFIN's 241 nextval columns read as before
+        assertEquals("name rule: integer id", r.decide("public.t", "psg_id", "integer", false, "default nextval()").source);
+        // off: as before 0.3
+        assertFalse(r.catalog(false).decide("public.t", "serial_no", "integer", false, "identity column").churn);
+        // the rules file still has the last word
+        ChurnRules keep = rules("  public.t:\n    include: [serial_no]\n");
+        assertFalse(keep.decide("public.t", "serial_no", "integer", false, "identity column").churn);
+    }
 }

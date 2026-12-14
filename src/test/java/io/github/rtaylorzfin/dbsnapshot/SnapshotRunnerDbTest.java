@@ -118,6 +118,89 @@ public class SnapshotRunnerDbTest {
         }
     }
 
+    private String rulesOutput(String... args) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        ByteArrayOutputStream e = new ByteArrayOutputStream();
+        String[] full = new String[args.length + 2];
+        full[0] = "--jdbc-url";
+        full[1] = System.getenv("SNAPSHOT_TEST_JDBC_URL");
+        System.arraycopy(args, 0, full, 2, args.length);
+        int code = RulesCli.run(full, java.util.Map.of(), new PrintStream(o), new PrintStream(e));
+        assertEquals(e.toString(), 0, code);
+        return o.toString();
+    }
+
+    private void catalogTables() throws Exception {
+        exec("CREATE TABLE " + SCHEMA + ".parent (pk integer PRIMARY KEY, name text)",
+                "CREATE SEQUENCE " + SCHEMA + ".s",
+                "CREATE TABLE " + SCHEMA + ".c (serial_no integer GENERATED ALWAYS AS IDENTITY, legacy integer DEFAULT nextval('"
+                        + SCHEMA + ".s'), parent_ref integer REFERENCES " + SCHEMA + ".parent (pk), tag text, other_id integer, made timestamp)");
+    }
+
+    @Test
+    public void rulesShowsEachColumnsRoleAndTheRuleThatDecidedIt() throws Exception {
+        catalogTables();
+        String out = rulesOutput(SCHEMA + ".c");
+        assertTrue(out, out.contains("serial_no   excluded  catalog: identity column"));
+        assertTrue(out, out.contains("legacy      excluded  catalog: default nextval()"));
+        assertTrue(out, out.contains("parent_ref  hashed    reference -> " + SCHEMA + ".parent.pk; hashed as id (default: hashed)"));
+        assertTrue(out, out.contains("tag         hashed    default: hashed"));
+        assertTrue(out, out.contains("other_id    excluded  name rule: integer id"));
+        assertTrue(out, out.contains("made        excluded  name rule: date/time"));
+        // no catalog: only the names count, so the generated columns are hashed again (as before 0.3)
+        String off = rulesOutput("--no-catalog", SCHEMA + ".c");
+        assertTrue(off, off.contains("serial_no   hashed    default: hashed"));
+        // --check lists the guesses: other_id (not generated, not an FK); not parent_ref (an FK, hashed) or serial_no (generated)
+        String check = rulesOutput("--check", SCHEMA + ".c");
+        assertTrue(check, check.contains(SCHEMA + ".c.other_id  integer"));
+        assertFalse(check, check.contains("serial_no"));
+        // the frozen rules are YAML, and loading them with --no-catalog reproduces the effective rules
+        String yaml = rulesOutput("--format", "registry", SCHEMA + ".c");
+        assertTrue(yaml, yaml.contains("  " + SCHEMA + ".c:\n    exclude: [serial_no, legacy]\n"));
+        ChurnRules frozen = ChurnRules.parse(new java.io.StringReader(yaml), "frozen.yaml").catalog(false);
+        assertTrue(frozen.isChurn(SCHEMA + ".c", "serial_no", "integer", false));
+        assertTrue(frozen.isChurn(SCHEMA + ".c", "legacy", "integer", false));
+        assertFalse(frozen.isChurn(SCHEMA + ".c", "tag", "text", false));
+        // the old command still prints its old format, with a deprecation line on stderr
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        ByteArrayOutputStream e = new ByteArrayOutputStream();
+        ChurnColumnsCli.run(new String[]{"--jdbc-url", System.getenv("SNAPSHOT_TEST_JDBC_URL"), SCHEMA + ".c"}, java.util.Map.of(), new PrintStream(o), new PrintStream(e));
+        assertEquals(SCHEMA + "|c|serial_no;legacy;other_id;made|parent_ref;tag\n", o.toString());
+        assertTrue(e.toString().contains("deprecated"));
+    }
+
+    @Test
+    public void aSnapshotRecordsItsRulesAndTheCatalogSetting() throws Exception {
+        catalogTables();
+        Path on = snapshot("cat-on", false);
+        List<String> lines = Files.readAllLines(on.resolve("rules.tsv"));
+        assertTrue(lines.contains("# catalog=on"));
+        assertTrue(lines.contains(SCHEMA + ".c\tserial_no\texcluded\tcatalog: identity column\t"));
+        assertTrue(lines.contains(SCHEMA + ".c\tparent_ref\thashed\tdefault: hashed\t" + SCHEMA + ".parent.pk"));
+        assertTrue(read(on.resolve("registry.txt")).contains("catalog=on\n"));
+        assertTrue(read(on.resolve("summary.csv")).contains(",serial_no;legacy;other_id;made,"));
+        Path off = snapshotNoCatalog("cat-off");
+        assertTrue(Files.readAllLines(off.resolve("rules.tsv")).contains("# catalog=off"));
+        assertTrue(read(off.resolve("summary.csv")).contains(",other_id;made,"));
+        try {
+            new CompareRunner(on, off, tmp.getRoot().toPath().resolve("o"), false, new PrintStream(new ByteArrayOutputStream())).run();
+            fail();
+        } catch (UsageException e) {
+            assertTrue(e.getMessage().contains("catalog on"));
+        }
+    }
+
+    private Path snapshotNoCatalog(String name) throws Exception {
+        Path dir = tmp.getRoot().toPath().resolve(name);
+        SnapshotRunner.Options o = new SnapshotRunner.Options();
+        o.outdir = dir;
+        o.schemas = List.of(SCHEMA);
+        o.hashes = true;
+        o.catalog = false;
+        new SnapshotRunner(conn, o, new PrintStream(new ByteArrayOutputStream())).run();
+        return dir;
+    }
+
     @Test
     public void snapshotKeepsAByteIdenticalCopyOfTheRulesAndPrintsTheRulesLine() throws Exception {
         exec("CREATE TABLE " + SCHEMA + ".p (v text)", "INSERT INTO " + SCHEMA + ".p VALUES ('a')");
@@ -263,10 +346,10 @@ public class SnapshotRunnerDbTest {
         String t = csv.stream().filter(l -> l.startsWith(SCHEMA + ",t,")).findFirst().get();
         // 4 rows -> 3; every raw hash changed (new ids), but only 2 real changes: the edit (1 added, 1 removed)
         // and the lost duplicate (1 removed, a duplicate copy)
-        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,", t);
-        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,"));
-        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,"));
-        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,"));
+        assertEquals(SCHEMA + ",t,4,3,-1,3,4,1,2,id;created_at,changed,1,1,0,1,,", t);
+        assertTrue(csv.contains(SCHEMA + ",gone,1,,-1,0,1,0,1,,removed,0,1,0,0,,"));
+        assertTrue(csv.contains(SCHEMA + ",fresh,,2,2,2,0,2,0,,added,0,0,0,2,,"));
+        assertTrue(csv.contains(SCHEMA + ",empty_t,0,0,0,0,0,0,0,,unchanged,0,0,0,0,,"));
 
         List<String> added = Files.readAllLines(out.resolve("rows/" + SCHEMA + ".t.added.tsv"));
         assertEquals(2, added.size());   // header + the edited row

@@ -71,6 +71,8 @@ public class SnapshotRunner {
         public boolean force;
         public String registry;   // null: no registry; "zfin": bundled; else a file path
         public boolean acrossDatabases;
+        /** Read generated (identity / nextval) columns from the catalog; --no-catalog turns it off. */
+        public boolean catalog = true;
 
         /** Build from parsed flags (and their env fallbacks). Throws UsageException. */
         public static Options from(CliArgs a) {
@@ -99,6 +101,7 @@ public class SnapshotRunner {
             o.hashes = a.has("with-hashes") || o.rows;   // rows are keyed by hash
             o.force = a.has("force");
             o.acrossDatabases = a.has("across-databases");
+            o.catalog = !a.has("no-catalog");
             o.registry = a.get("registry");
             return o;
         }
@@ -237,13 +240,14 @@ public class SnapshotRunner {
                 throw new UsageException("--tables: no such table: " + t);
             }
         }
-        ChurnRules rules = ChurnColumns.loadRegistry(opt.registry).acrossDatabases(opt.acrossDatabases);
+        ChurnRules rules = ChurnColumns.loadRegistry(opt.registry).acrossDatabases(opt.acrossDatabases).catalog(opt.catalog);
         Map<String, ChurnRules.TableColumns> cols = ChurnColumns.resolve(conn, opt.schemas, opt.tables, rules);
 
         out.println("Rules: " + ChurnColumns.rulesLine(rules.registryName(), rules.registrySha256(), rules.registryOrigin()));
         out.println("Snapshotting " + tables.size() + " tables to " + opt.outdir);
         Files.write(opt.outdir.resolve(RULES_FILE),
                 rules.registryBytes() != null ? rules.registryBytes() : NO_RULES_TEXT.getBytes(StandardCharsets.UTF_8));
+        RulesFile.write(opt.outdir, rules, cols.values(), java.util.Map.of("mode", opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB));
         Files.write(opt.outdir.resolve(MODE_FILE),
                 ((opt.acrossDatabases ? MODE_ACROSS_DATABASES : MODE_SAME_DB) + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder leftOut = new StringBuilder();
@@ -254,7 +258,7 @@ public class SnapshotRunner {
             }
         }
         Files.write(opt.outdir.resolve(REGISTRY_FILE),
-                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\norigin=" + rules.registryOrigin()
+                ("name=" + rules.registryName() + "\nsha256=" + rules.registrySha256() + "\norigin=" + rules.registryOrigin() + "\ncatalog=" + (rules.catalog() ? "on" : "off")
                         + "\nsame_db_left_out=" + leftOut + "\n").getBytes(StandardCharsets.UTF_8));
         Path tmp = opt.outdir.resolve(SUMMARY + ".tmp");
         try (CSVPrinter printer = new CSVPrinter(Files.newBufferedWriter(tmp, StandardCharsets.UTF_8), CSV_FORMAT)) {
