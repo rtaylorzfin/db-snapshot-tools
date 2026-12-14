@@ -208,4 +208,4 @@ as, say, `z tool db-compare <stack-a> <stack-b>`, with `z` handling stack names 
 
 ## License
 
-Not chosen yet.
+BSD 3-Clause, see [LICENSE](LICENSE).

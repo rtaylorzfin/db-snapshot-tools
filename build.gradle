@@ -41,7 +41,8 @@ shadowJar {
     manifest {
         attributes 'Main-Class': 'io.github.rtaylorzfin.dbsnapshot.Main',
                    'Implementation-Title': 'db-snapshot-tools',
-                   'Implementation-Version': project.version
+                   'Implementation-Version': project.version,
+                   'Bundle-License': 'BSD-3-Clause'
     }
 }
 jar {
