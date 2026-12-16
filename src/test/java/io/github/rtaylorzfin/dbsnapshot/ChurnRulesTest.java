@@ -326,4 +326,23 @@ public class ChurnRulesTest {
         assertNull(ChurnRules.javaOnlySyntax("\\d+\\+"));   // an escaped plus is not a possessive quantifier
         assertNull(ChurnRules.javaOnlySyntax("(?<=a)b"));       // lookbehind is PostgreSQL syntax too
     }
+
+    @Test
+    public void theBundledZfinRulesCountTheAssemblyColumnsAndFollowTheLinkReference() throws Exception {
+        ChurnRules r = ChurnRules.parse(new StringReader(new String(ChurnColumns.bundledBytes("zfin"), java.nio.charset.StandardCharsets.UTF_8)), "zfin");
+        // integer *_id columns are churn by the name rules; the bundled file makes these two content
+        assertEquals("include", r.directive("public.db_link_assembly", "dbla_a_pk_id"));
+        assertFalse(r.decide("public.db_link_assembly", "dbla_a_pk_id", "bigint", false, null).churn);
+        assertEquals("include", r.directive("public.marker_assembly", "ma_a_pk_id"));
+        assertFalse(r.decide("public.marker_assembly", "ma_a_pk_id", "bigint", false, null).churn);
+        // the same column on another table is still churn
+        assertTrue(r.decide("public.other_assembly", "oa_a_pk_id", "bigint", false, null).churn);
+        // the link id is churn, and it points at db_link's key
+        assertTrue(r.decide("public.db_link_assembly", "dbla_pk_id", "bigint", true, null).churn);
+        ChurnRules.RefSpec ref = r.declaredReference("public.db_link_assembly", "dbla_dblink_zdb_id");
+        assertNotNull(ref);
+        assertEquals("public.db_link.dblink_zdb_id", ref.target);
+        assertEquals("auto", ref.resolve);
+        assertNull(r.declaredReference("public.marker_assembly", "ma_a_pk_id"));
+    }
 }

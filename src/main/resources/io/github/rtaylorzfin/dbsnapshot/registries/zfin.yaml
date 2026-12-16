@@ -54,6 +54,16 @@ tables:
     key: [dblink_linked_recid, dblink_acc_num, dblink_fdbcont_zdb_id]
     exclude: [dblink_zdb_id, dblink_info]
 
+  # The assembly a link names. dbla_a_pk_id is an integer *_id, so the auto rules drop it as churn,
+  # but which assembly a row names is content (it is stable: assemblies are not re-created by a load).
+  # dbla_dblink_zdb_id is the db_link row's ZDB-DBLINK- id, re-created by every load; declared as a
+  # reference, --references=content hashes the link's own content (db_link above) instead, so a
+  # re-created link is not a row lost and another added.
+  public.db_link_assembly:
+    include: [dbla_a_pk_id]
+    references:
+      dbla_dblink_zdb_id: public.db_link.dblink_zdb_id
+
   # What a row is attributed to or active for can be a db_link, whose ZDB-DBLINK- id is
   # re-created by every load. --references=content resolves exactly those (a type whose
   # table's key is excluded); other types stay plain ids.
@@ -99,3 +109,7 @@ tables:
   # Sole integer PK that is a natural key, not a surrogate: the NCBI Gene ID.
   public.entrez_gene:
     include: [eg_acc_num]
+
+  # ma_a_pk_id: the assembly a marker is on; an integer *_id the auto rules would drop, but it is content.
+  public.marker_assembly:
+    include: [ma_a_pk_id]

@@ -1,4 +1,4 @@
-# v0.3.0 (in progress, branch `next`)
+# v0.3.0
 
 Phase 1: rules derived from the catalog.
 
