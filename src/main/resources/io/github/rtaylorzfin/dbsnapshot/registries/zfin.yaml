@@ -65,6 +65,32 @@ tables:
     references:
       zactvd_zdb_id: {via: zfin-object}
 
+  # Tables that point at a db_link by its ZDB-DBLINK- id, which every `main` load re-creates. Each is a
+  # foreign key in the database, but foreign keys count only with --catalog, so they are declared here:
+  # with --references=content a row then stands for the link's key (gene, accession, database), not for
+  # the id. Without these, a load that keeps its link ids shows every row as lost and added again.
+  public.db_link_assembly:
+    include: [dbla_a_pk_id]
+    references:
+      dbla_dblink_zdb_id: public.db_link.dblink_zdb_id
+  public.one_to_one_accession:
+    references:
+      ooa_dblink_zdb_id: public.db_link.dblink_zdb_id
+  public.reference_protein:
+    references:
+      rp_dblink_zdb_id: public.db_link.dblink_zdb_id
+  public.expression_experiment2:
+    references:
+      xpatex_dblink_zdb_id: public.db_link.dblink_zdb_id
+
+  # Which assembly (GRCz11, GRCz12tu, ...). assembly is a small static lookup table, so its a_pk_id is
+  # stable and the column is the content of the row; the name rule for integer ids would drop it and
+  # a row moved to another assembly would go unnoticed. (db_link_assembly's is included above.)
+  public.marker_assembly:
+    include: [ma_a_pk_id]
+  public.foreign_db:
+    include: [fdb_assembly_id]
+
   # gffs_psg_id / gffs_pg_id are churn in id mode (see below). In content mode they are the
   # phenotype statement and source the row stands for. (#2146 adds foreign keys for them;
   # once those exist the catalog finds the same targets and these entries are harmless duplicates.)

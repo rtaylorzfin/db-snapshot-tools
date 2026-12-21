@@ -199,7 +199,8 @@ different parent is. It is right within one database and across databases, and i
   file's entries count, so a `content` snapshot differs from an `id` one only in the references you declared
   (ZFIN's `zfin.yaml` declares what it needs). `{via: name}` uses a `resolvers:` entry for ids of any object
   type: it reads a lookup table (type -> table, key column) at snapshot time. ZFIN's `zfin-object`
-  resolver covers `record_attribution` and `zdb_active_data`.
+  resolver covers `record_attribution` and `zdb_active_data`; the four tables that point at a `db_link`
+  (`db_link_assembly`, `one_to_one_accession`, `reference_protein`, `expression_experiment2`) are declared directly.
 - **When it is resolved:** only when the target table's own rules exclude its key (the id is re-created by
   each load). A stable key stays a plain id. `resolve: always|never` overrides it per reference.
 - **Safeguards:** the target must be unique; recursion stops at `--reference-depth` hops (3 by default;
