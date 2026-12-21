@@ -303,6 +303,20 @@ public class ChurnRulesTest {
     }
 
     @Test
+    public void theBundledZfinRulesFollowEveryReferenceToADbLinkAndKeepTheAssembly() throws Exception {
+        // every single-column foreign key to db_link in ZFIN; without --catalog only these entries make them references
+        ChurnRules r = ChurnColumns.loadRegistry("zfin");
+        for (String[] c : new String[][]{{"public.db_link_assembly", "dbla_dblink_zdb_id"}, {"public.one_to_one_accession", "ooa_dblink_zdb_id"},
+                {"public.reference_protein", "rp_dblink_zdb_id"}, {"public.expression_experiment2", "xpatex_dblink_zdb_id"}}) {
+            assertEquals(c[0] + "." + c[1], "public.db_link.dblink_zdb_id", r.declaredReference(c[0], c[1]).target);
+        }
+        // the assembly a row is on is content, not a surrogate id
+        assertFalse(r.isChurn("public.db_link_assembly", "dbla_a_pk_id", "bigint", false));
+        assertFalse(r.isChurn("public.marker_assembly", "ma_a_pk_id", "bigint", false));
+        assertFalse(r.isChurn("public.foreign_db", "fdb_assembly_id", "integer", false));
+    }
+
+    @Test
     public void aKeyIsAListOfColumnsPerTable() throws Exception {
         ChurnRules r = rules("  public.t:\n    key: [a, b]\n    exclude: [a_id]\n");
         assertEquals(java.util.List.of("a", "b"), r.keyOf("public.t"));
